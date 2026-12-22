@@ -39,3 +39,17 @@ Two physical Android devices are currently available, including a Nothing Phone 
 
 Future tests should inject clocks, dispatchers, and transport implementations when needed.
 
+
+## Phase 1 stabilization manual acceptance — passed
+
+Physical Phase 1 acceptance has passed. The checklist below records the scope for future verification.
+
+- Cold launch in light and dark mode. Check the starting window and first frame.
+- Navigate between home, profile editing and connectivity in dark mode. Check text, labels, outlines, buttons and permission descriptions.
+- Switch light to dark and dark to light while the app is open. Check system bars and navigation after recreation.
+- Open the keyboard on onboarding and profile editing. Check scrolling and system bar spacing.
+- Verify Wi-Fi radio state and network association separately. Explicit radio disable and restore were confirmed on the connected device. Quick Settings can disconnect a network while Android still reports the radio enabled. The reason for that platform behavior remains unconfirmed.
+- Toggle Bluetooth and verify its state.
+- Grant, deny and revoke permissions in Android settings. Verify the request action is disabled when all are granted, and settings remain available for recovery.
+- Restart and verify the username and device identity persist. Repeat with internet unavailable.
+- Android instrumentation execution remains unverified. Its APK was compiled during the earlier validation.

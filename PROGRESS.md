@@ -2,36 +2,29 @@
 
 ## Current phase
 
-Phase 1 — Identity, permissions, and connectivity information
+Phase 1 — Complete, physical acceptance passed.
 
 ## Completed
 
-- Phase 0 foundation remains in place: single-module Compose app, Material 3 themes, Navigation, and Hilt.
-- Added a DataStore-backed local identity with a generated UUID, validated username, profile editing, and explicit persistence-error handling.
-- Excluded the identity DataStore from cloud backup and device transfer to avoid duplicated local identities.
-- Added API-aware connectivity permission resolution, persistent request history, classification, explicit Activity Result permission requests, settings navigation, and lifecycle refresh.
-- Added capability/radio-state inspection and a connectivity settings destination. No radio operation is started.
-- Added JVM tests for identity, history, permission logic, and connectivity state. Added Android instrumentation tests for DataStore concurrency and identity recreation; they compile but are not executed.
+- Phase 0 foundation remains in place with Compose, Material 3, Navigation and Hilt.
+- DataStore-backed identity supports persistent UUIDs, validated usernames and profile editing. Save completion and failure are handled explicitly.
+- Connectivity settings provide API-aware permission requests, request history, recovery navigation and lifecycle refresh.
+- System-adaptive starting windows and shared Compose surfaces support light and dark themes and safe window insets.
+- Wi-Fi radio state and Wi-Fi network association are displayed separately. Foreground observation updates both as the platform changes.
+- BLE advertising capability is reported as unknown when it cannot be established.
 
-## Pending
+## Validation
 
-- Final physical-device verification, including Android instrumentation execution, is pending. Do not begin Phase 2.
+- The previous full Phase 1 validation passed debug APK compilation, JVM tests, lint and Android-test APK compilation. The JVM suite had 45 tests, 43 passed, 0 failed and 2 documented Windows DataStore skips.
+- Targeted identity/connectivity validation passed after the save and capability corrections.
+- The final Wi-Fi change passed incremental APK compilation, 9 targeted tests and lint with 0 errors and 8 existing warnings.
+- Physical acceptance of Phase 1 is complete. The explicit Wi-Fi radio test confirmed enabled/connected, disabled/disconnected and restored enabled/connected states. The original Wi-Fi setting was restored.
+- Android instrumentation execution remains unverified. The Android-test APK was compiled during the earlier validation.
 
-## Build and test status
+## Known issues
 
-- `./gradlew.bat assembleDebug testDebugUnitTest lintDebug assembleDebugAndroidTest` passed on 2026-12-19.
-- JVM tests: 40 total, 38 passed, 0 failed, 2 skipped. Lint passed. The debug and Android-test APKs compiled; Android instrumentation was not executed.
+- Two Windows JVM DataStore diagnostics remain intentionally skipped after atomic-rename IOExceptions. Their root cause remains unconfirmed.
 
-## Known issues / blockers
+## Next phase
 
-- Two Windows JVM DataStore diagnostics remain intentionally ignored after `IOException` failures during atomic rename: concurrent permission-history writes and a write after DataStore recreation. Their root cause is unconfirmed. Equivalent Android instrumentation tests are compiled but await device execution.
-- Kotlin's daemon previously encountered a OneDrive incremental-cache registration conflict. Gradle retried without the Kotlin daemon and completed. If it recurs, use `./gradlew.bat --stop` before rebuilding or keep active build outputs out of concurrently-open processes.
-
-## Decisions requiring approval
-
-- Final physical-device/emulator verification of permissions, radios, navigation, themes, and Android instrumentation tests.
-
-## Recommended next action
-
-Run the checklist in `docs/TESTING.md`, record device results, then seek approval before Phase 2.
-
+Phase 2 requires separate approval. No communication functionality was added in Phase 1.

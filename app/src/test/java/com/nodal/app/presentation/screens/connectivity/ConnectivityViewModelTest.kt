@@ -71,6 +71,28 @@ class ConnectivityViewModelTest {
         assertEquals(inspector.value, viewModel.capabilities)
     }
 
+    @Test fun wifiBroadcastUpdatesObservableCapabilities() = runTest {
+        val viewModel = viewModel(MutableStateFlow(Result.success(emptySet<String>())))
+        dispatcher.scheduler.advanceUntilIdle()
+        viewModel.onWifiStateChanged(com.nodal.app.domain.model.WifiRadioState.DISABLING)
+        assertEquals(com.nodal.app.domain.model.WifiRadioState.DISABLING, viewModel.capabilities.wifiState)
+        viewModel.onWifiStateChanged(com.nodal.app.domain.model.WifiRadioState.DISABLED)
+        assertEquals(false, viewModel.capabilities.wifiEnabled)
+        viewModel.onWifiStateChanged(com.nodal.app.domain.model.WifiRadioState.ENABLED)
+        assertEquals(true, viewModel.capabilities.wifiEnabled)
+    }
+    @Test fun wifiNetworkConnectionIsIndependentOfRadioState() = runTest {
+        val viewModel = viewModel(MutableStateFlow(Result.success(emptySet<String>())))
+        dispatcher.scheduler.advanceUntilIdle()
+        viewModel.onWifiStateChanged(com.nodal.app.domain.model.WifiRadioState.ENABLED)
+        viewModel.onWifiNetworkStateChanged(false)
+        assertEquals(true, viewModel.capabilities.wifiEnabled)
+        assertEquals(false, viewModel.wifiNetworkConnected)
+        viewModel.onWifiNetworkStateChanged(true)
+        assertEquals(true, viewModel.wifiNetworkConnected)
+        viewModel.onWifiNetworkStateChanged(null)
+        assertEquals(null, viewModel.wifiNetworkConnected)
+    }
     private fun viewModel(history: MutableStateFlow<Result<Set<String>>>, inspector: FakeInspector = FakeInspector(supportedCapabilities)) = ConnectivityViewModel(inspector, ConnectivityPermissionResolver(), PermissionStateClassifier(), FakeHistoryRepository(history))
 
     private class FakeHistoryRepository(private val history: Flow<Result<Set<String>>>) : PermissionRequestHistoryRepository {
