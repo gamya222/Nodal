@@ -73,3 +73,15 @@ For mutual discovery, install the same APK on two compatible BLE-advertising pho
 The targeted run passed all 15 tests across the protocol, session and token-provider suites. The incremental debug build passed. Two-device acceptance confirmed that rapid restarts updated the same peer row and that the row expired normally while the receiver continued scanning.
 
 Use the corrected APK on both phones. Start A and then B, and confirm A shows exactly one peer. Quickly stop and restart B while A is still scanning, keeping each gap below 15 seconds. Repeat and verify the same row continues to receive updates. Stop B early enough that A has more than 15 seconds left in its own session, then check that the row expires while A is still scanning.
+
+## Phase 3 automated and physical acceptance
+
+JVM coverage exercises bounded control-frame encoding, malformed rejection, fragmentation/reassembly, request cancellation, stale-session isolation, rejection, incoming explicit-decision behavior, and approval only after identity exchange plus completion acknowledgement. Android GATT API behavior and two-device transport exchange remain unverified until physical acceptance.
+
+The production notification queue has deterministic JVM coverage for callback sequencing, stale-peer callbacks, immediate submission failure and timeout. A failed notification transport is conservatively invalidated until GATT disconnect, preventing same-peer delayed callback ambiguity.
+
+`BleConnectionFacadeTest` uses the production client/server port contracts with fakes to cover incoming ownership, readiness gating, stale callbacks, cancellation, disconnect cleanup and foreground Bluetooth-loss termination.
+
+The final targeted Phase 3 JVM run executed 13 connection, queue and facade tests with zero failures or skips. Incremental debug assembly and lint passed. Two-device acceptance remains pending.
+
+Two-device procedure: discover mutually, request from A to B, verify B sees an incoming request, accept and verify both show the exchanged peer display name, then disconnect from either device. Repeat rejection and requester cancellation. Confirm an active connection survives discovery timeout, and Bluetooth disablement or permission loss ends it safely. No claim of encrypted, verified, or persistent trust is made.

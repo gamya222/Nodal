@@ -40,6 +40,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.nodal.app.data.discovery.AndroidDiscoveryRadio
+import com.nodal.app.data.connection.AndroidGattControlClient
+import com.nodal.app.data.connection.BleConnectionFacade
+import com.nodal.app.data.connection.NodalGattControlServer
 import com.nodal.app.domain.discovery.AdvertisingStatus
 import com.nodal.app.domain.discovery.DiscoveryException
 import com.nodal.app.domain.discovery.DiscoveryIssue
@@ -47,29 +50,41 @@ import com.nodal.app.domain.discovery.DiscoveryPhase
 import com.nodal.app.domain.discovery.DiscoverySession
 import com.nodal.app.domain.discovery.DiscoveryTokenProvider
 import com.nodal.app.domain.discovery.ScanStatus
+import com.nodal.app.domain.connection.ConnectionPhase
 import com.nodal.app.domain.model.PermissionState
+import com.nodal.app.domain.model.DeviceIdentity
 import com.nodal.app.domain.repository.PermissionRequestHistoryRepository
+import com.nodal.app.domain.repository.DeviceIdentityRepository
 import com.nodal.app.domain.usecase.ConnectivityPermissionResolver
 import com.nodal.app.domain.usecase.PermissionStateClassifier
 import com.nodal.app.presentation.permissions.rememberRuntimePermissionRequester
 import com.nodal.app.presentation.screens.connectivity.findActivity
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 
 @HiltViewModel
 internal class NearbyDevicesViewModel @Inject constructor(
     private val radio: AndroidDiscoveryRadio,
+    server: NodalGattControlServer,
+    client: AndroidGattControlClient,
+    identityRepository: DeviceIdentityRepository,
     tokens: DiscoveryTokenProvider,
     resolver: ConnectivityPermissionResolver,
     val classifier: PermissionStateClassifier,
     val history: PermissionRequestHistoryRepository,
 ) : ViewModel() {
+    private var localIdentity: DeviceIdentity? = null
+    val connection = BleConnectionFacade(viewModelScope, server, client) { localIdentity }
     val required = resolver.resolve(Build.VERSION.SDK_INT).filter { it.permission.startsWith("android.permission.BLUETOOTH_") }
     private val session = DiscoverySession(radio, viewModelScope, SystemClock::elapsedRealtime, tokens)
     val state = session.state
     var issue by mutableStateOf<DiscoveryIssue?>(null)
         private set
     private var watcher: AutoCloseable? = null
+
+    init { viewModelScope.launch { identityRepository.observe().collect { localIdentity = it.getOrNull() } } }
 
     fun resume(refreshPermissions: () -> Unit) {
         try {
@@ -86,6 +101,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
     fun refresh() {
         issue = radio.blockingIssue()
         session.availabilityChanged(issue)
+        issue?.let { connection.unavailable("Bluetooth is unavailable") }
     }
 
     fun start() {
@@ -98,6 +114,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
 
     fun pause() {
         session.stop()
+        connection.unavailable("Connection ended because the app left the foreground")
         watcher?.close()
         watcher = null
     }
@@ -109,6 +126,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
 @Composable
 internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesViewModel = hiltViewModel()) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val connection by viewModel.connection.state.collectAsStateWithLifecycle()
     val owner = LocalLifecycleOwner.current
     val context = LocalContext.current
     val activity = context.findActivity()
@@ -229,6 +247,20 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                     }
                     Text("Nearby devices: ${state.peers.size}", style = MaterialTheme.typography.titleMedium)
                     if (state.peers.isEmpty()) Text("No nearby Nodal devices found.")
+                    when (connection.phase) {
+                        ConnectionPhase.CONNECTING -> Text("Connecting to nearby device…")
+                        ConnectionPhase.PREPARING -> Text("Preparing secure control channel…")
+                        ConnectionPhase.OUTGOING_PENDING -> { Text("Connection request pending"); Button(onClick = viewModel.connection::cancel) { Text("Cancel request") } }
+                        ConnectionPhase.INCOMING_PENDING -> {
+                            Text("Incoming connection request from ${connection.requesterName ?: "nearby device"}")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Button(onClick = viewModel.connection::accept) { Text("Accept") }; TextButton(onClick = viewModel.connection::reject) { Text("Reject") } }
+                        }
+                        ConnectionPhase.EXCHANGING_IDENTITY -> Text("Exchanging approved identity…")
+                        ConnectionPhase.APPROVED -> { Text("Connected with ${connection.peer?.username ?: "nearby peer"}"); Button(onClick = viewModel.connection::disconnect) { Text("Disconnect") } }
+                        ConnectionPhase.REJECTED -> Text("Connection request was rejected.")
+                        ConnectionPhase.FAILED -> Text(connection.error ?: "Connection failed. Try again.")
+                        else -> Unit
+                    }
                 }
             }
             items(state.peers, key = { it.token }) { peer ->
@@ -238,6 +270,9 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                     val signal = peer.rssi?.let { " · $it dBm" }.orEmpty()
                     Text("${peer.transport}$signal · Seen within 15 seconds")
                     Text("Temporary peer ID · Unverified")
+                    if (connection.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)) {
+                        Button(onClick = { viewModel.connection.requestConnection(peer.token) }) { Text("Request connection") }
+                    }
                 }
             }
         }

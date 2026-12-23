@@ -1,0 +1,106 @@
+package com.nodal.app.data.connection
+
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothStatusCodes
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import android.os.Build
+import com.nodal.app.domain.connection.ControlFragments
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.map
+
+/** Android-only GATT control service. No characteristic is readable. */
+@Singleton
+internal class NodalGattControlServer @Inject constructor(@ApplicationContext private val context: Context) : GattControlServerPort {
+    companion object {
+        val SERVICE_UUID: UUID = UUID.fromString("98c68f86-8e6e-4f9b-9a37-8d4fe1c2a001")
+        val CLIENT_TO_SERVER_UUID: UUID = UUID.fromString("98c68f86-8e6e-4f9b-9a37-8d4fe1c2a002")
+        val SERVER_TO_CLIENT_UUID: UUID = UUID.fromString("98c68f86-8e6e-4f9b-9a37-8d4fe1c2a003")
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    }
+    data class Inbound(val device: BluetoothDevice, val value: ByteArray)
+    private val inboundMutable = MutableSharedFlow<Inbound>(extraBufferCapacity = 16)
+    val inbound = inboundMutable.asSharedFlow()
+    override val inboundFrames = inbound.map { ServerInbound(it.device.address, it.value) }
+    private val connectedMutable = MutableSharedFlow<BluetoothDevice>(extraBufferCapacity = 4)
+    val connected = connectedMutable.asSharedFlow()
+    override val connectedPeers = connected.map { it.address }
+    private val subscribers = mutableSetOf<String>()
+    private val invalidNotifications = mutableSetOf<String>()
+    private val reassembly = mutableMapOf<String, ControlFragments.Reassembler>()
+    private var server: BluetoothGattServer? = null
+    private var ready = false
+    private var completion: ((Boolean) -> Unit)? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val devices = mutableMapOf<String, BluetoothDevice>()
+    private val notifications = NotificationQueue(::submitNotification, { handler.postDelayed(it, 5_000) }, handler::removeCallbacks)
+
+    fun ensureReady(result: (Boolean) -> Unit) {
+        if (ready) return result(true)
+        if (context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return result(false)
+        completion = result
+        val manager = context.getSystemService(BluetoothManager::class.java) ?: return complete(false)
+        val opened = manager.openGattServer(context, callback) ?: return complete(false)
+        server = opened
+        if (!opened.addService(service())) close()
+    }
+    fun close() { notifications.cancel(); ready = false; subscribers.clear(); invalidNotifications.clear(); reassembly.clear(); devices.clear(); try { if (permitted()) server?.close() } catch (_: SecurityException) { }; server = null; completion?.invoke(false); completion = null }
+    fun transmit(device: BluetoothDevice, fragments: List<ByteArray>, finished: (Boolean) -> Unit): Boolean {
+        if (!ready || device.address !in subscribers || device.address in invalidNotifications || !permitted()) return false
+        devices[device.address] = device
+        return notifications.enqueue(device.address, fragments) { success -> if (!success) invalidNotifications += device.address; finished(success) }
+    }
+    override fun transmit(peer: String, fragments: List<ByteArray>, finished: (Boolean) -> Unit): Boolean = devices[peer]?.let { transmit(it, fragments, finished) } ?: false
+    private fun submitNotification(peer: String, fragment: ByteArray): Boolean {
+        val device = devices[peer] ?: return false
+        if (!ready || peer !in subscribers) return false
+        val characteristic = server?.getService(SERVICE_UUID)?.getCharacteristic(SERVER_TO_CLIENT_UUID) ?: return false
+        characteristic.value = fragment
+        val accepted = try {
+            if (!permitted()) false else if (Build.VERSION.SDK_INT >= 33) {
+                server?.notifyCharacteristicChanged(device, characteristic, false, fragment) == BluetoothStatusCodes.SUCCESS
+            } else {
+                server?.notifyCharacteristicChanged(device, characteristic, false) == true
+            }
+        } catch (_: SecurityException) { false }
+        return accepted
+    }
+    private fun complete(value: Boolean) { ready = value; completion?.invoke(value); completion = null }
+    private fun service() = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY).apply {
+        addCharacteristic(BluetoothGattCharacteristic(CLIENT_TO_SERVER_UUID, BluetoothGattCharacteristic.PROPERTY_WRITE, BluetoothGattCharacteristic.PERMISSION_WRITE).apply { writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT })
+        addCharacteristic(BluetoothGattCharacteristic(SERVER_TO_CLIENT_UUID, BluetoothGattCharacteristic.PROPERTY_NOTIFY, 0).apply { addDescriptor(BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE)) })
+    }
+    private val callback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) { if (service.uuid == SERVICE_UUID) complete(status == BluetoothGatt.GATT_SUCCESS) }
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothGatt.STATE_CONNECTED) connectedMutable.tryEmit(device)
+            if (newState == BluetoothGatt.STATE_DISCONNECTED) { subscribers.remove(device.address); invalidNotifications.remove(device.address); reassembly.remove(device.address); devices.remove(device.address); notifications.cancel(device.address) }
+        }
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) = notifications.completed(device.address, status == BluetoothGatt.GATT_SUCCESS)
+        override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
+            val valid = characteristic.uuid == CLIENT_TO_SERVER_UUID && !preparedWrite && offset == 0 && value.isNotEmpty()
+            if (responseNeeded && permitted()) try { server?.sendResponse(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: SecurityException) { }
+            if (valid) reassembly.getOrPut(device.address) { ControlFragments.Reassembler() }.accept(value)?.let { inboundMutable.tryEmit(Inbound(device, it)) }
+        }
+        override fun onDescriptorWriteRequest(device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
+            val valid = descriptor.uuid == CCCD_UUID && !preparedWrite && offset == 0 && (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) || value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE))
+            if (valid) { if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) subscribers += device.address else subscribers -= device.address }
+            if (responseNeeded && permitted()) try { server?.sendResponse(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: SecurityException) { }
+        }
+    }
+    private fun permitted() = context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+}

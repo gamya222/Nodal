@@ -1,0 +1,59 @@
+package com.nodal.app.domain.connection
+
+import com.nodal.app.domain.model.DeviceIdentity
+import java.time.Instant
+import java.util.UUID
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ConnectionCoordinatorTest {
+    private class Link : ConnectionTransport {
+        val sent = mutableListOf<ByteArray>(); var closed = false
+        override fun send(frame: ByteArray) = !closed.also { if (!closed) sent += frame }
+        override fun close() { closed = true }
+    }
+    private val identity = DeviceIdentity(UUID.randomUUID(), "Nodal", Instant.EPOCH)
+
+    @Test fun outgoingRequestWaitsForAcceptanceAndCancellationCleansUp() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        val link = Link(); coordinator.connected(link); coordinator.requestConnection()
+        assertEquals(ConnectionPhase.OUTGOING_PENDING, coordinator.state.value.phase)
+        assertEquals(ConnectionControlProtocol.Type.REQUEST, ConnectionControlProtocol.decode(link.sent.single())!!.type)
+        coordinator.cancel()
+        assertEquals(ConnectionPhase.DISCONNECTED, coordinator.state.value.phase); assertTrue(link.closed)
+    }
+    @Test fun staleSessionFrameIsIgnored() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        val link = Link(); coordinator.connected(link); coordinator.requestConnection()
+        coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.ACCEPT, UUID.randomUUID(), 1)))
+        assertEquals(ConnectionPhase.OUTGOING_PENDING, coordinator.state.value.phase)
+    }
+    @Test fun rejectionLeavesLogicalSessionRejected() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }; val link = Link(); coordinator.connected(link); coordinator.requestConnection()
+        val request = ConnectionControlProtocol.decode(link.sent.single())!!
+        coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REJECT, request.sessionId, request.requestId)))
+        assertEquals(ConnectionPhase.REJECTED, coordinator.state.value.phase)
+    }
+    @Test fun incomingRequestRequiresExplicitAcceptance() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }; val link = Link(); coordinator.connected(link)
+        val session = UUID.randomUUID(); coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REQUEST, session, 4, "Peer".toByteArray())))
+        assertEquals(ConnectionPhase.INCOMING_PENDING, coordinator.state.value.phase)
+        coordinator.reject(); assertEquals(ConnectionPhase.REJECTED, coordinator.state.value.phase)
+    }
+    @Test fun acceptanceAndIdentityCompletionAreRequiredBeforeApproval() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }; val link = Link(); coordinator.connected(link); coordinator.requestConnection()
+        val request = ConnectionControlProtocol.decode(link.sent.single())!!
+        coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.ACCEPT, request.sessionId, request.requestId)))
+        assertEquals(ConnectionPhase.EXCHANGING_IDENTITY, coordinator.state.value.phase)
+        val peer = UUID.randomUUID()
+        coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.IDENTITY, request.sessionId, request.requestId, "$peer|Peer".toByteArray())))
+        assertEquals(ConnectionPhase.EXCHANGING_IDENTITY, coordinator.state.value.phase)
+        coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.COMPLETE, request.sessionId, request.requestId)))
+        assertEquals(ConnectionPhase.APPROVED, coordinator.state.value.phase)
+        assertEquals("Peer", coordinator.state.value.peer?.username)
+    }
+}

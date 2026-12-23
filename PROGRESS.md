@@ -33,3 +33,9 @@ Phase 2 — Foreground BLE discovery complete. Two-device physical acceptance pa
 - One physical phone confirmed scanner registration, advertising startup, the 30-second timeout, explicit Stop, screen exit, app backgrounding and session cancellation when Bluetooth was turned off. The original Bluetooth setting was restored. Two Android devices subsequently passed mutual discovery and final physical acceptance.
 - NOD-009 keeps the temporary discovery token across rapid restarts and rotates it after 30 seconds of inactivity. The 15-second observation TTL and BLE wire format are unchanged. Two-device testing confirmed that rapid restarts update one peer row and that the row expires normally once observations stop. The token is process-local and provides no authentication or continuity guarantee across process death.
 - Connection handshakes, messaging, additional transports and background discovery remain future phases.
+
+## Phase 3
+
+- Foreground BLE GATT control transport, explicit connection approval, and temporary-peer endpoint handling are implemented pending two-device acceptance.
+- The connection protocol is versioned and bounded; discovery identifiers remain distinct from exchanged persistent identities.
+- No messaging, persistent contacts, encryption, routing, Wi-Fi transport, or background service is implemented.

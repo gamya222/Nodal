@@ -22,6 +22,9 @@ import com.nodal.app.domain.discovery.DiscoveryException
 import com.nodal.app.domain.discovery.DiscoveryIssue
 import com.nodal.app.domain.discovery.DiscoveryProtocol
 import com.nodal.app.domain.discovery.DiscoveryRadio
+import com.nodal.app.data.connection.NodalGattControlServer
+import com.nodal.app.data.connection.BleEndpointRegistry
+import android.os.SystemClock
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -31,6 +34,8 @@ import javax.inject.Inject
 
 internal class AndroidDiscoveryRadio @Inject constructor(
     @ApplicationContext private val context: Context,
+    private val controlServer: NodalGattControlServer,
+    private val endpoints: BleEndpointRegistry,
 ) : DiscoveryRadio {
     private companion object {
         // Android can wait for scanner registration. Serialize scan commands off the UI thread.
@@ -87,6 +92,7 @@ internal class AndroidDiscoveryRadio @Inject constructor(
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, scan: ScanResult) {
                 val payload = scan.scanRecord?.getServiceData(uuid)
+                DiscoveryProtocol.decode(payload)?.let { endpoints.record(it, scan.device, SystemClock.elapsedRealtime()) }
                 mainExecutor.execute { result(payload, scan.rssi.takeIf { it in -127..20 }) }
             }
 
@@ -181,7 +187,7 @@ internal class AndroidDiscoveryRadio @Inject constructor(
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-            .setConnectable(false)
+            .setConnectable(true)
             .setTimeout(DISCOVERY_DURATION_MS.toInt())
             .build()
         val primary = AdvertiseData.Builder().addServiceUuid(uuid).build()
@@ -189,7 +195,21 @@ internal class AndroidDiscoveryRadio @Inject constructor(
         if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED) {
             throw DiscoveryException(DiscoveryIssue.PERMISSION_REQUIRED)
         }
-        advertiser.startAdvertising(settings, primary, response, callback)
+        // The GATT service must be registered before connectable advertising becomes visible.
+        controlServer.ensureReady { available ->
+            if (closed) return@ensureReady
+            if (!available) {
+                failure(DiscoveryException(DiscoveryIssue.PLATFORM_ERROR))
+            } else {
+                try {
+                    advertiser.startAdvertising(settings, primary, response, callback)
+                } catch (_: SecurityException) {
+                    failure(DiscoveryException(DiscoveryIssue.PERMISSION_REQUIRED))
+                } catch (_: RuntimeException) {
+                    failure(DiscoveryException(DiscoveryIssue.ADVERTISE_FAILED))
+                }
+            }
+        }
         AutoCloseable {
             closed = true
             stop(callback)
