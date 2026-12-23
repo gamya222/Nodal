@@ -35,9 +35,38 @@ internal class BleConnectionFacade(
     private var messageId = 0
     private var collisionPending = false
     private val idlePhases = setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)
+    private var wifiLink: ConnectionTransport? = null
+    val usingWifiDirect get() = wifiLink != null
+
+    val wifiListener = object : WifiDirectRadio.Listener {
+        override fun reserve(link: ConnectionTransport): Boolean {
+            if (state.value.phase !in idlePhases || state.value.finishing) return false
+            wifiLink = link
+            coordinator.connecting(link)
+            return true
+        }
+
+        override fun ready(link: ConnectionTransport, outgoing: Boolean) {
+            if (wifiLink !== link || state.value.phase != ConnectionPhase.CONNECTING) return
+            coordinator.connected(link)
+            if (outgoing) coordinator.requestConnection()
+        }
+
+        override fun frame(link: ConnectionTransport, frame: ByteArray) {
+            if (wifiLink === link) coordinator.received(frame)
+        }
+
+        override fun ended(link: ConnectionTransport, reason: String) {
+            if (wifiLink !== link) return
+            wifiLink = null
+            if (state.value.finishing) coordinator.disconnected()
+            else if (state.value.phase !in idlePhases) coordinator.failed(reason)
+        }
+    }
 
     init {
         scope.launch { server.inboundFrames.collect { inbound ->
+            if (usingWifiDirect) return@collect
             val phase = state.value.phase
             val frame = ConnectionControlProtocol.decode(inbound.value)
             if (frame?.type == ConnectionControlProtocol.Type.REQUEST &&
@@ -101,7 +130,11 @@ internal class BleConnectionFacade(
     }
     fun accept() = coordinator.accept()
     fun reject() = coordinator.reject()
-    fun cancel() = coordinator.cancel()
+    fun cancel() {
+        if (usingWifiDirect && state.value.phase == ConnectionPhase.CONNECTING) {
+            coordinator.failed("Wi-Fi Direct connection cancelled")
+        } else coordinator.cancel()
+    }
     fun disconnect() = coordinator.disconnect()
     fun unavailable(reason: String) { generation.incrementAndGet(); coordinator.failed(reason); client.close(); serverPeer = null }
 

@@ -46,6 +46,7 @@ import com.nodal.app.data.discovery.AndroidDiscoveryRadio
 import com.nodal.app.data.connection.AndroidGattControlClient
 import com.nodal.app.data.connection.BleConnectionFacade
 import com.nodal.app.data.connection.NodalGattControlServer
+import com.nodal.app.data.connection.WifiDirectRadio
 import com.nodal.app.domain.discovery.AdvertisingStatus
 import com.nodal.app.domain.discovery.DiscoveryException
 import com.nodal.app.domain.discovery.DiscoveryIssue
@@ -73,6 +74,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
     private val radio: AndroidDiscoveryRadio,
     server: NodalGattControlServer,
     client: AndroidGattControlClient,
+    private val wifi: WifiDirectRadio,
     identityRepository: DeviceIdentityRepository,
     tokens: DiscoveryTokenProvider,
     resolver: ConnectivityPermissionResolver,
@@ -86,6 +88,10 @@ internal class NearbyDevicesViewModel @Inject constructor(
         onWriteTimeout = connection::messageWriteTimedOut)
     init { connection.messagingReceiver(delivery::receive) }
     val required = resolver.resolve(Build.VERSION.SDK_INT).filter { it.permission.startsWith("android.permission.BLUETOOTH_") }
+    val wifiRequired = resolver.wifiDirectRuntime(Build.VERSION.SDK_INT)
+    val wifiState = wifi.state
+    var wifiIssue by mutableStateOf<String?>(null)
+        private set
     private val session = DiscoverySession(radio, viewModelScope, SystemClock::elapsedRealtime, tokens)
     val state = session.state
     var issue by mutableStateOf<DiscoveryIssue?>(null)
@@ -107,27 +113,43 @@ internal class NearbyDevicesViewModel @Inject constructor(
     }
 
     fun refresh() {
+        wifiIssue = wifi.unavailable()
+        wifi.refresh()
         issue = radio.blockingIssue()
         session.availabilityChanged(issue)
-        issue?.let { connection.unavailable("Bluetooth is unavailable") }
+        if (!connection.usingWifiDirect) issue?.let { connection.unavailable("Bluetooth is unavailable") }
     }
 
     fun start() {
-        if (watcher == null) return
+        if (watcher == null || wifiState.value.active) return
         refresh()
         session.start()
     }
 
     fun stop() = session.stop()
 
+    fun startWifi() {
+        if (connection.state.value.finishing ||
+            connection.state.value.phase !in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)) return
+        session.stop()
+        wifi.start(viewModelScope, connection.wifiListener)
+    }
+    fun requestWifi(peer: Long) = wifi.request(peer)
+    fun stopWifi() = wifi.stop()
+
     fun pause() {
         session.stop()
-        connection.unavailable("Connection ended because the app left the foreground")
+        if (!connection.usingWifiDirect) connection.unavailable("Connection ended because the app left the foreground")
         watcher?.close()
         watcher = null
     }
 
-    override fun onCleared() = pause()
+    fun leave() {
+        wifi.stop("Wi-Fi Direct ended when Nodal left the foreground")
+        pause()
+    }
+
+    override fun onCleared() = leave()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -135,6 +157,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
 internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesViewModel = hiltViewModel()) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val connection by viewModel.connection.state.collectAsStateWithLifecycle()
+    val wifi by viewModel.wifiState.collectAsStateWithLifecycle()
     val owner = LocalLifecycleOwner.current
     val context = LocalContext.current
     val activity = context.findActivity()
@@ -165,13 +188,14 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                     viewModel.resume { refreshPermissions() }
                 }
                 Lifecycle.Event.ON_PAUSE -> viewModel.pause()
+                Lifecycle.Event.ON_STOP -> viewModel.leave()
                 else -> Unit
             }
         }
         owner.lifecycle.addObserver(observer)
         onDispose {
             owner.lifecycle.removeObserver(observer)
-            viewModel.pause()
+            viewModel.leave()
         }
     }
     val ownerId = viewModel.localIdentity?.deviceId?.toString().orEmpty()
@@ -196,9 +220,14 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
         it.second == PermissionState.NOT_YET_REQUESTED || it.second == PermissionState.DENIED_WITH_RATIONALE
     }.map { it.first }
     val issue = viewModel.issue
+    val idle = !connection.finishing && connection.phase in
+        setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)
+    val missingWifi = viewModel.wifiRequired.any {
+        context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+    }
     Scaffold(topBar = {
         TopAppBar(title = { Text("Nearby Devices") }, navigationIcon = {
-            TextButton(onClick = { viewModel.pause(); onBack() }) { Text("Back") }
+            TextButton(onClick = { viewModel.leave(); onBack() }) { Text("Back") }
         })
     }) { insets ->
         LazyColumn(
@@ -236,7 +265,7 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                         if (state.active) {
                             Button(onClick = viewModel::stop) { Text("Stop Discovery") }
                         } else {
-                            Button(onClick = viewModel::start, enabled = state.canStart && issue == null) {
+                            Button(onClick = viewModel::start, enabled = state.canStart && issue == null && !wifi.active) {
                                 Text("Start Discovery")
                             }
                         }
@@ -264,8 +293,11 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                     Text("Nearby devices: ${state.peers.size}", style = MaterialTheme.typography.titleMedium)
                     if (state.peers.isEmpty()) Text("No nearby Nodal devices found.")
                     when (connection.phase) {
-                        ConnectionPhase.CONNECTING -> Text("Connecting to nearby device…")
-                        ConnectionPhase.PREPARING -> Text("Preparing secure control channel…")
+                        ConnectionPhase.CONNECTING -> {
+                            Text("Connecting to nearby device…")
+                            if (wifi.active) TextButton(onClick = viewModel.connection::cancel) { Text("Cancel connection") }
+                        }
+                        ConnectionPhase.PREPARING -> Text("Preparing control channel…")
                         ConnectionPhase.OUTGOING_PENDING -> { Text("Connection request pending"); Button(onClick = viewModel.connection::cancel) { Text("Cancel request") } }
                         ConnectionPhase.INCOMING_PENDING -> {
                             Text("Incoming connection request from ${connection.requesterName ?: "nearby device"}")
@@ -274,11 +306,42 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                         ConnectionPhase.EXCHANGING_IDENTITY -> Text("Exchanging approved identity…")
                         ConnectionPhase.CANCELLING -> Text("Cancelling connection request…")
                         ConnectionPhase.DISCONNECTING -> Text("Disconnecting…")
-                        ConnectionPhase.APPROVED -> { Text("Connected with ${connection.peer?.username ?: "nearby peer"}"); Button(onClick = viewModel.connection::disconnect) { Text("Disconnect") } }
+                        ConnectionPhase.APPROVED -> {
+                            val transport = if (wifi.connected) "Wi-Fi Direct" else "Bluetooth LE"
+                            Text("Connected with ${connection.peer?.username ?: "nearby peer"} over $transport")
+                            Button(onClick = viewModel.connection::disconnect) { Text("Disconnect") }
+                        }
                         ConnectionPhase.REJECTED -> Text("Connection request was rejected.")
                         ConnectionPhase.FAILED -> Text(connection.error ?: "Connection failed. Try again.")
                         else -> Unit
                     }
+                }
+            }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
+                    Text(viewModel.wifiIssue ?: wifi.status)
+                    if (missingWifi) {
+                        Button(onClick = { requester.request(viewModel.wifiRequired) }, enabled = !requester.isRequesting) {
+                            Text("Allow Wi-Fi Direct permissions")
+                        }
+                        TextButton(onClick = {
+                            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null)))
+                        }) { Text("Open app settings") }
+                    } else if (!wifi.active) {
+                        Button(onClick = viewModel::startWifi, enabled = idle && viewModel.wifiIssue == null) {
+                            Text("Discover over Wi-Fi Direct")
+                        }
+                    } else if (idle) {
+                        TextButton(onClick = viewModel::stopWifi) { Text("Stop Wi-Fi Direct discovery") }
+                    }
+                }
+            }
+            items(wifi.peers, key = { "wifi-${it.id}" }) { peer ->
+                Column {
+                    Text(peer.label)
+                    Button(onClick = { viewModel.requestWifi(peer.id) }, enabled = idle) { Text("Request Wi-Fi Direct connection") }
                 }
             }
             if (connection.phase == ConnectionPhase.APPROVED && connection.messagingSession == null) item {

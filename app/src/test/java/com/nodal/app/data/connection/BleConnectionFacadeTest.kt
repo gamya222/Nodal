@@ -2,6 +2,8 @@ package com.nodal.app.data.connection
 
 import com.nodal.app.domain.connection.ConnectionPhase
 import com.nodal.app.domain.connection.ConnectionControlProtocol
+import com.nodal.app.domain.connection.ConnectionTransport
+import com.nodal.app.domain.messaging.MessageEnvelope
 import com.nodal.app.domain.model.DeviceIdentity
 import java.time.Instant
 import java.util.UUID
@@ -11,10 +13,79 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BleConnectionFacadeTest {
+    private class WifiLink : ConnectionTransport {
+        val sent = ArrayDeque<ByteArray>()
+        var closed = false
+        override fun send(frame: ByteArray) = true.also { sent.addLast(frame) }
+        override fun close() { closed = true }
+    }
+
+    @Test fun wifiApprovalGatesBidirectionalMessagesAndAcknowledgements() = runTest {
+        val a = identity()
+        val b = identity().copy(username = "Remote")
+        val sender = BleConnectionFacade(backgroundScope, Server(), Client()) { a }
+        val receiver = BleConnectionFacade(backgroundScope, Server(), Client()) { b }
+        val outgoing = WifiLink()
+        val incoming = WifiLink()
+        val message = MessageEnvelope(UUID.randomUUID(), a.deviceId, b.deviceId, 0L, "Hello")
+        assertTrue(sender.wifiListener.reserve(outgoing))
+        assertTrue(receiver.wifiListener.reserve(incoming))
+        assertTrue(outgoing.sent.isEmpty())
+        assertFalse(sender.transmit(UUID.randomUUID(), message) {})
+        receiver.wifiListener.ready(incoming, false)
+        sender.wifiListener.ready(outgoing, true)
+        fun drain() {
+            while (outgoing.sent.isNotEmpty() || incoming.sent.isNotEmpty()) {
+                while (outgoing.sent.isNotEmpty()) receiver.wifiListener.frame(incoming, outgoing.sent.removeFirst())
+                while (incoming.sent.isNotEmpty()) sender.wifiListener.frame(outgoing, incoming.sent.removeFirst())
+            }
+        }
+        drain()
+        assertEquals(ConnectionPhase.INCOMING_PENDING, receiver.state.value.phase)
+        assertEquals(ConnectionPhase.OUTGOING_PENDING, sender.state.value.phase)
+        receiver.accept()
+        drain()
+        val session = checkNotNull(sender.state.value.messagingSession)
+        assertEquals(session, receiver.state.value.messagingSession)
+        val delivered = mutableListOf<MessageEnvelope>()
+        receiver.messagingReceiver { id, envelope ->
+            delivered += envelope
+            assertTrue(receiver.transmit(id, message.copy(sender = b.deviceId, recipient = a.deviceId, text = null)) {})
+        }
+        sender.messagingReceiver { _, envelope -> delivered += envelope }
+        assertTrue(sender.transmit(session, message) {})
+        drain()
+        assertEquals(listOf(message, message.copy(sender = b.deviceId, recipient = a.deviceId, text = null)), delivered)
+        sender.disconnect()
+        drain()
+        assertTrue(outgoing.closed)
+        receiver.wifiListener.ended(incoming, "Remote closed")
+        assertTrue(incoming.closed)
+        assertEquals(ConnectionPhase.DISCONNECTED, receiver.state.value.phase)
+    }
+
+    @Test fun wifiLossReleasesReservationAndIgnoresSupersededCallbacks() = runTest {
+        val facade = BleConnectionFacade(backgroundScope, Server(), Client()) { identity() }
+        val old = WifiLink()
+        val next = WifiLink()
+        assertTrue(facade.wifiListener.reserve(old))
+        assertFalse(facade.wifiListener.reserve(next))
+        facade.wifiListener.ended(old, "Wi-Fi disabled")
+        assertTrue(old.closed)
+        assertEquals(ConnectionPhase.FAILED, facade.state.value.phase)
+        assertTrue(facade.wifiListener.reserve(next))
+        facade.wifiListener.ready(old, true)
+        facade.wifiListener.ended(old, "Late callback")
+        assertTrue(next.sent.isEmpty())
+        assertEquals(ConnectionPhase.CONNECTING, facade.state.value.phase)
+        facade.cancel()
+        assertTrue(next.closed)
+    }
     private class Client : GattControlClientPort {
         lateinit var listener: AndroidGattControlClient.Listener; var closed = 0; val sent = mutableListOf<ByteArray>()
         override fun connect(token: Long, listener: AndroidGattControlClient.Listener) { this.listener = listener }

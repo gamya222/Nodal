@@ -107,3 +107,21 @@ The first two-phone run used the existing approved BLE link with Wi-Fi and mobil
 Final validation passed 21 targeted JVM tests, four on-device Room and delivery tests, debug APK assembly, Android test APK assembly, and lint with zero errors and eight warnings. Unicode and emoji passed automated codec and database coverage. Controlled delivery tests covered interrupted writes and lost acknowledgements.
 
 The developer accepted Phase 4 messaging and the keyboard correction on two Android phones. With the keyboard open, the composer met the keyboard edge. The header, Send button and latest message remained visible through opening and closing. After the layout change, incremental debug assembly and lint passed with zero errors and eight existing warnings.
+
+## Phase 5 Wi-Fi Direct and TCP
+
+The targeted suite covers partial and adjacent TCP records, malformed lengths, truncated input, introduction compatibility, real loopback sockets in both logical roles, group peer selection, stale logical callbacks, and approval-gated delivery through the production facade. The Phase 4 on-device Room results carry forward.
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests 'com.nodal.app.data.connection.*' --tests 'com.nodal.app.domain.connection.*' --tests 'com.nodal.app.domain.messaging.*' :app:assembleDebug :app:lintDebug
+```
+
+The final incremental run passed 30 targeted JVM tests with zero failures or skips. Debug APK assembly passed and lint reported zero errors and nine warnings. ADB listed no connected devices.
+
+The completion check reran the two Wi-Fi Direct group tests after the discovery and group cleanup fixes. Both passed. Incremental debug assembly and lint passed with zero lint errors and nine warnings. Earlier transport and messaging results were reused.
+
+The developer confirmed successful Phase 5 physical acceptance. The handover records the overall result and supplies no individual check results.
+
+### Two-device regression procedure
+
+Install the same debug APK on two authorized phones, preserving app data. Leave Wi-Fi enabled and disconnect from infrastructure Wi-Fi and mobile data. Start Wi-Fi Direct discovery on both phones. Let A request B, respond to any Android invitation, then accept the Nodal request on B. Verify the transport label and send text both ways. Confirm Delivered follows receiver persistence. Test Reject, Cancel, simultaneous requests, disconnect, group release, and a fresh connection. Disable Wi-Fi during a send, reconnect to the same approved peer, and verify the queued message arrives once. Check that a different approved peer cannot receive the queue and that BLE still works after Wi-Fi Direct ends. Restore the original device settings.

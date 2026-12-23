@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 4 — Direct offline messaging complete. Two-device messaging and keyboard layout acceptance passed.
+Phase 5 — Explicit Wi-Fi Direct and TCP transport complete. The developer confirmed successful physical acceptance.
 
 Room persists history and queued messages. On two phones, bidirectional BLE delivery worked offline, and a queued message survived relaunch and delivered after fresh approval. Both phones kept the header, Send button and latest message visible when opening and closing the keyboard.
 
@@ -40,4 +40,10 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 
 - Foreground BLE GATT control and approval passed developer acceptance on two Android devices. Stabilization covered NOD-010 through NOD-014, including rejection, cancellation, disconnect, and reconnection during active discovery. All 17 targeted JVM tests, incremental debug assembly, and lint passed. Lint reported zero errors and eight existing warnings.
 - The connection protocol is versioned and bounded; discovery identifiers remain distinct from exchanged persistent identities.
-- No messaging, persistent contacts, encryption, routing, Wi-Fi transport, or background service is implemented.
+- Phase 3 covered connection approval. Messaging was introduced in Phase 4 and the Wi-Fi Direct path in Phase 5.
+
+## Phase 5
+
+- Nearby Devices offers explicit Wi-Fi Direct discovery and connection alongside BLE. Both transports share the same approval, Room history, queued delivery and acknowledgement logic.
+- Wi-Fi Direct uses Android group formation and bounded foreground TCP framing.
+- Incremental debug assembly and lint passed. The targeted connection and messaging suites passed 30 JVM tests with zero failures or skips.
