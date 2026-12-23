@@ -194,7 +194,7 @@ fun ConnectivityRoute(onBack: () -> Unit, viewModel: ConnectivityViewModel = hil
     }
 }
 
-private fun Context.findActivity(): ComponentActivity? = when (this) {
+internal fun Context.findActivity(): ComponentActivity? = when (this) {
     is ComponentActivity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null

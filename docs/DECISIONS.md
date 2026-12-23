@@ -40,3 +40,20 @@
 - Final adaptive scoring weights and relay-owner controls.
 - Final physical-device results for Android instrumentation and permission/radio behavior.
 
+
+## Phase 2 BLE discovery protocol
+
+Nodal uses service UUID `97e22b87-1f8d-4cb2-bdf8-810ceba17743`. The advertiser uses non-connectable, scannable legacy advertising with balanced settings. Each structure below includes the BLE AD length and type bytes.
+
+| Packet | AD structure bytes in wire order | Size |
+|---|---|---|
+| Primary advertisement | `11 07` followed by the service UUID in BLE byte order | 18 bytes |
+| Scan response | `1A 21` followed by the same UUID in BLE byte order, version `01` and an eight-byte big-endian temporary discovery token | 27 bytes |
+
+The UUID bytes in both structures are `43 77 A1 EB 0C 81 F8 BD B2 4C 8D 1F 87 2B E2 97`. Android constructs the AD structures. The primary packet also has room for a three-byte flags structure if the platform adds one. Both packets fit the 31-byte legacy limits. The app requests neither the adapter name nor a TX power AD field.
+
+The scanner filters by service UUID. It skips missing service data and accepts only a nine-byte version-1 payload. The process keeps the 64-bit random token in memory and reuses it when discovery restarts less than 30 seconds after the previous session ends. A restart at or after that monotonic inactivity threshold generates a new token. The token can survive destination ViewModel recreation within the process. Each run has its own internal object identity for callback isolation. NOD-009 fixed duplicate rows created when a restart changed the advertised token while the receiving device still held the preceding observation. Two-device acceptance confirmed that rapid restarts keep one row and that observations still expire after 15 seconds. The token identifies observations for deduplication and self-filtering, with no continuity guarantee across process death. The payload contains no username, persistent UUID, device name, or address, and offers no authentication or contact approval.
+
+The destination ViewModel owns a single coordinator with independent scan and advertising states. The Android adapter owns native callback registration and reports platform failures. Scanner registration and stop commands are serialized off the UI thread because Android can wait for registration. The coordinator uses a monotonic clock, expires unrefreshed observations after 15 seconds and clears peers on stop. Pause ends the session, including navigation, foreground loss and configuration change. Returning requires an explicit start. Android 12+ Bluetooth permissions gate the feature. The scan permission declares `neverForLocation` because Nodal uses these advertisements solely for discovery and reports RSSI without estimating distance or location. Android can filter some beacon types under this declaration. The Nodal payload passed discovery on the two acceptance devices. Device and OEM differences remain possible.
+
+Connections, approval, handshakes, messaging, routing and background discovery are outside the Phase 2 protocol.

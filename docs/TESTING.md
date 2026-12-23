@@ -53,3 +53,23 @@ Physical Phase 1 acceptance has passed. The checklist below records the scope fo
 - Grant, deny and revoke permissions in Android settings. Verify the request action is disabled when all are granted, and settings remain available for recovery.
 - Restart and verify the username and device identity persist. Repeat with internet unavailable.
 - Android instrumentation execution remains unverified. Its APK was compiled during the earlier validation.
+
+## Phase 2 BLE discovery — physical acceptance passed
+
+Run only the new discovery JVM suites and incremental checks for this change.
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests 'com.nodal.app.domain.discovery.*Test' assembleDebug lintDebug
+```
+
+`DiscoveryProtocolTest` passed 3 tests and `DiscoverySessionTest` passed 8 tests, with zero failures or skips. The incremental APK build and lint passed. Lint reported zero errors and eight existing warnings. Phase 1 validation was reused.
+
+On one BLE-capable phone, an in-place install preserved app data. Android reported successful scanner registration and Nodal displayed advertising active after the platform success callback. Explicit Stop, the 30-second timeout, Back, app backgrounding and disabling Bluetooth ended the session. Re-enabling Bluetooth restored availability. The remaining physical acceptance checks, including permission dialogs and rotation, were subsequently completed.
+
+For mutual discovery, install the same APK on two compatible BLE-advertising phones. Leave Bluetooth enabled, disconnect infrastructure networking where practical, and overlap explicit discovery sessions. Verify each phone sees one row for the other and repeat observations update it. Stop one phone while the other still scans and check that the peer expires after 15 seconds. Verify both phones stop cleanly and restore any changed settings. Mutual discovery passed on two Android devices. Early testing exposed duplicate rows after rapid restarts, which the NOD-009 correction resolved.
+
+### NOD-009 restart acceptance — passed
+
+The targeted run passed all 15 tests across the protocol, session and token-provider suites. The incremental debug build passed. Two-device acceptance confirmed that rapid restarts updated the same peer row and that the row expired normally while the receiver continued scanning.
+
+Use the corrected APK on both phones. Start A and then B, and confirm A shows exactly one peer. Quickly stop and restart B while A is still scanning, keeping each gap below 15 seconds. Repeat and verify the same row continues to receive updates. Stop B early enough that A has more than 15 seconds left in its own session, then check that the row expires while A is still scanning.

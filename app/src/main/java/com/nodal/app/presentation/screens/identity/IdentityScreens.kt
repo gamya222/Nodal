@@ -14,19 +14,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodal.app.presentation.identity.IdentityViewModel
 
 @Composable
-fun IdentityRoute(onConnectivity: () -> Unit, viewModel: IdentityViewModel = hiltViewModel()) {
+fun IdentityRoute(onConnectivity: () -> Unit, onNearby: () -> Unit, viewModel: IdentityViewModel = hiltViewModel()) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val identity = state.identity
     when {
         state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         identity == null -> ProfileForm("Welcome to Nodal", "Choose a local display name. Nodal works without internet.",
             "Continue", "", state.saving, state.error, viewModel::save)
-        else -> Home(identity.username, state.saving, state.error, state.saveVersion, viewModel::save, onConnectivity)
+        else -> Home(identity.username, state.saving, state.error, state.saveVersion, viewModel::save, onConnectivity, onNearby)
     }
 }
 
 @Composable
-private fun Home(name: String, saving: Boolean, error: String?, saveVersion: Long, save: (String) -> Unit, onConnectivity: () -> Unit) {
+private fun Home(name: String, saving: Boolean, error: String?, saveVersion: Long, save: (String) -> Unit, onConnectivity: () -> Unit, onNearby: () -> Unit) {
     var editing by rememberSaveable { mutableStateOf(false) }
     var editVersion by rememberSaveable { mutableLongStateOf(saveVersion) }
     LaunchedEffect(saveVersion) { if (editing && saveVersion > editVersion) editing = false }
@@ -41,6 +41,7 @@ private fun Home(name: String, saving: Boolean, error: String?, saveVersion: Lon
             Text(name, style = MaterialTheme.typography.headlineSmall)
             Button(onClick = { editVersion = saveVersion; editing = true }) { Text("Edit profile") }
             Button(onClick = onConnectivity) { Text("Connectivity settings") }
+            Button(onClick = onNearby) { Text("Nearby Devices") }
             Text("No conversations yet — communication is not implemented.")
         }
     }
