@@ -1,6 +1,7 @@
 package com.nodal.app.data.connection
 
 import com.nodal.app.domain.connection.ConnectionPhase
+import com.nodal.app.domain.connection.ConnectionControlProtocol
 import com.nodal.app.domain.model.DeviceIdentity
 import java.time.Instant
 import java.util.UUID
@@ -22,26 +23,75 @@ class BleConnectionFacadeTest {
     }
     private class Server : GattControlServerPort {
         val peers = MutableSharedFlow<String>(extraBufferCapacity = 2); val frames = MutableSharedFlow<ServerInbound>(extraBufferCapacity = 2); var sent = 0
+        var completion: ((Boolean) -> Unit)? = null
         override val connectedPeers = peers; override val inboundFrames = frames
-        override fun transmit(peer: String, fragments: List<ByteArray>, finished: (Boolean) -> Unit) = true.also { sent += fragments.size }
+        override fun transmit(peer: String, fragments: List<ByteArray>, finished: (Boolean) -> Unit) = true.also { sent += fragments.size; completion = finished }
     }
     private fun identity() = DeviceIdentity(UUID.randomUUID(), "Local", Instant.EPOCH)
 
     @Test fun incomingPeerOwnsControlTransportUntilDisconnect() = runTest {
         val server = Server(); val client = Client(); val facade = BleConnectionFacade(backgroundScope, server, client) { identity() }
         runCurrent()
-        server.peers.emit("peer-a"); runCurrent(); assertEquals(ConnectionPhase.PREPARING, facade.state.value.phase)
-        server.peers.emit("peer-b"); runCurrent(); assertEquals(ConnectionPhase.PREPARING, facade.state.value.phase)
-        facade.disconnect(); assertEquals(ConnectionPhase.DISCONNECTED, facade.state.value.phase); assertTrue(client.closed > 0)
+        server.peers.emit("peer-a")
+        runCurrent()
+        assertEquals(ConnectionPhase.DISCONNECTED, facade.state.value.phase)
+        val request = ConnectionControlProtocol.encode(
+            ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REQUEST, UUID.randomUUID(), 4, "Peer".toByteArray()),
+        )
+        server.frames.emit(ServerInbound("peer-a", request))
+        runCurrent()
+        assertEquals(ConnectionPhase.INCOMING_PENDING, facade.state.value.phase)
+        server.peers.emit("peer-b")
+        server.frames.emit(ServerInbound("peer-b", request))
+        runCurrent()
+        assertEquals(ConnectionPhase.INCOMING_PENDING, facade.state.value.phase)
+        facade.unavailable("Bluetooth unavailable"); assertEquals(ConnectionPhase.FAILED, facade.state.value.phase); assertTrue(client.closed > 0)
     }
     @Test fun outgoingWaitsForReadyAndStaleCallbacksAreIgnored() = runTest {
         val server = Server(); val client = Client(); val facade = BleConnectionFacade(backgroundScope, server, client) { identity() }
-        facade.requestConnection(1); val stale = client.listener; facade.requestConnection(2); stale.ready(); runCurrent(); assertEquals(ConnectionPhase.DISCONNECTED, facade.state.value.phase)
+        facade.requestConnection(1); val stale = client.listener; facade.unavailable("Bluetooth unavailable"); facade.requestConnection(2); stale.ready(); runCurrent(); assertEquals(ConnectionPhase.CONNECTING, facade.state.value.phase)
         client.listener.ready(); runCurrent(); assertEquals(ConnectionPhase.OUTGOING_PENDING, facade.state.value.phase)
     }
+    @Test fun serverCallbackForOutgoingLinkDoesNotClaimTheConnection() = runTest {
+        val server = Server()
+        val client = Client()
+        val facade = BleConnectionFacade(backgroundScope, server, client) { identity() }
+        runCurrent()
+        facade.requestConnection(1)
+        server.peers.emit("same-physical-link")
+        runCurrent()
+        assertEquals(ConnectionPhase.CONNECTING, facade.state.value.phase)
+        client.listener.ready()
+        runCurrent()
+        assertEquals(ConnectionPhase.OUTGOING_PENDING, facade.state.value.phase)
+        assertEquals(0, client.closed)
+        assertTrue(client.sent.isNotEmpty())
+    }
+
+    @Test fun collisionNotifiesOtherRequesterBeforeClosingTheLocalLink() = runTest {
+        val server = Server()
+        val client = Client()
+        val facade = BleConnectionFacade(backgroundScope, server, client) { identity() }
+        runCurrent()
+        facade.requestConnection(1)
+        client.listener.ready()
+        runCurrent()
+        server.frames.emit(ServerInbound("peer", ConnectionControlProtocol.encode(
+            ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REQUEST, UUID.randomUUID(), 4, "Peer".toByteArray()),
+        )))
+        runCurrent()
+        assertTrue(server.sent > 0)
+        assertEquals(ConnectionPhase.OUTGOING_PENDING, facade.state.value.phase)
+        assertEquals(0, client.closed)
+        checkNotNull(server.completion)(true)
+        runCurrent()
+        assertEquals(ConnectionPhase.FAILED, facade.state.value.phase)
+        assertEquals(1, client.closed)
+    }
+
     @Test fun cancellationAndForegroundLossCleanUpClient() = runTest {
         val server = Server(); val client = Client(); val facade = BleConnectionFacade(backgroundScope, server, client) { identity() }
-        facade.requestConnection(1); client.listener.ready(); runCurrent(); facade.cancel(); assertEquals(ConnectionPhase.DISCONNECTED, facade.state.value.phase)
+        facade.requestConnection(1); client.listener.ready(); runCurrent(); facade.cancel(); runCurrent(); assertEquals(ConnectionPhase.DISCONNECTED, facade.state.value.phase)
         facade.unavailable("Bluetooth unavailable"); assertEquals(ConnectionPhase.FAILED, facade.state.value.phase); assertTrue(client.closed >= 2)
     }
 }

@@ -256,6 +256,8 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Button(onClick = viewModel.connection::accept) { Text("Accept") }; TextButton(onClick = viewModel.connection::reject) { Text("Reject") } }
                         }
                         ConnectionPhase.EXCHANGING_IDENTITY -> Text("Exchanging approved identity…")
+                        ConnectionPhase.CANCELLING -> Text("Cancelling connection request…")
+                        ConnectionPhase.DISCONNECTING -> Text("Disconnecting…")
                         ConnectionPhase.APPROVED -> { Text("Connected with ${connection.peer?.username ?: "nearby peer"}"); Button(onClick = viewModel.connection::disconnect) { Text("Disconnect") } }
                         ConnectionPhase.REJECTED -> Text("Connection request was rejected.")
                         ConnectionPhase.FAILED -> Text(connection.error ?: "Connection failed. Try again.")
@@ -270,7 +272,7 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                     val signal = peer.rssi?.let { " · $it dBm" }.orEmpty()
                     Text("${peer.transport}$signal · Seen within 15 seconds")
                     Text("Temporary peer ID · Unverified")
-                    if (connection.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)) {
+                    if (!connection.finishing && connection.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)) {
                         Button(onClick = { viewModel.connection.requestConnection(peer.token) }) { Text("Request connection") }
                     }
                 }

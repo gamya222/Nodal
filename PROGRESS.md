@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 2 — Foreground BLE discovery complete. Two-device physical acceptance passed.
+Phase 3 — BLE connection and approval stabilization complete. Two-device physical acceptance passed.
 
 ## Completed
 
@@ -36,6 +36,6 @@ Phase 2 — Foreground BLE discovery complete. Two-device physical acceptance pa
 
 ## Phase 3
 
-- Foreground BLE GATT control transport, explicit connection approval, and temporary-peer endpoint handling are implemented pending two-device acceptance.
+- Foreground BLE GATT control and approval passed developer acceptance on two Android devices. Stabilization covered NOD-010 through NOD-014, including rejection, cancellation, disconnect, and reconnection during active discovery. All 17 targeted JVM tests, incremental debug assembly, and lint passed. Lint reported zero errors and eight existing warnings.
 - The connection protocol is versioned and bounded; discovery identifiers remain distinct from exchanged persistent identities.
 - No messaging, persistent contacts, encryption, routing, Wi-Fi transport, or background service is implemented.

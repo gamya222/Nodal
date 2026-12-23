@@ -64,6 +64,18 @@ The GATT control service is `98c68f86-8e6e-4f9b-9a37-8d4fe1c2a001`; client write
 
 One foreground logical peer is supported. GATT connection, control-channel readiness, pending approval, identity exchange and approved state are distinct. A request is never approval. The requester sends its display name with the explicit request; persistent UUID and username exchange only after acceptance. Exchanged claims are not cryptographic proof and are not persisted as trusted contacts.
 
-The server registers before connectable advertising. A single notification queue sends one fragment only after the previous callback succeeds. Discovery may end independently of a pending/approved connection; foreground loss, Bluetooth disablement, permission loss, failure or disconnect ends the connection. Simultaneous outgoing requests currently remain single-peer serialized and require physical acceptance testing before any collision-policy claim.
+The server registers before connectable advertising. A single notification queue sends one fragment only after the previous callback succeeds. Discovery may end independently of a pending/approved connection; foreground loss, Bluetooth disablement, permission loss, failure or disconnect ends the connection. A bare GATT link does not claim the logical connection. An incoming request claims it only while idle. When both peers initiate, the recipient of a competing request replies with a rejection for that request before releasing the local link.
+
+Terminal actions publish the UI decision when made or received and keep the transport available for the last write or notification callback. Per-peer cleanup leaves the shared discovery GATT service running. Android link-loss detection remains separate from deliberate control frames.
 
 After notification timeout, cancellation, or asynchronous failure, the server invalidates that peer's notification transport until its GATT disconnect callback. Android notification callbacks carry device identity but no operation token, so this conservative rule prevents a delayed callback from advancing a replacement same-peer operation.
+
+### Phase 3 stabilization corrections
+
+| Issue | Decision |
+|---|---|
+| NOD-010 | Reserve the outgoing connection before GATT setup. A bare server callback cannot claim the logical session. Retain the notification subscriber and queue approval and identity fragments in order. |
+| NOD-011 | Publish the local rejection immediately and retain the link until the terminal notification completes or fails. Apply the received rejection as soon as the matching control frame arrives. |
+| NOD-012 | Guard actions by phase, session, and request. Ignore stale callbacks and overlapping UI actions. Reply to a competing outgoing request before releasing the link. |
+| NOD-013 | Release only the connected peer. Preserve the active scanner, advertiser, and shared GATT service so discovery and reconnection can continue within the original session. |
+| NOD-014 | Send explicit cancellation and disconnect frames. Update the remote state when the corresponding frame arrives, while keeping unexpected Bluetooth link loss separate. |

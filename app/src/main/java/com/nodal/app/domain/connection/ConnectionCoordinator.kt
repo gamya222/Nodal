@@ -12,8 +12,12 @@ import kotlinx.coroutines.launch
 
 internal enum class ConnectionPhase { DISCONNECTED, CONNECTING, PREPARING, OUTGOING_PENDING, INCOMING_PENDING, EXCHANGING_IDENTITY, APPROVED, REJECTED, CANCELLING, DISCONNECTING, FAILED }
 internal data class PeerIdentity(val deviceId: UUID, val username: String)
-internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null)
-internal interface ConnectionTransport : AutoCloseable { fun send(frame: ByteArray): Boolean }
+internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null, val finishing: Boolean = false)
+internal interface ConnectionTransport : AutoCloseable {
+    fun send(frame: ByteArray): Boolean
+    fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean =
+        send(frame).also { if (it) finished(true) }
+}
 
 /** Serialized, single-peer application approval state. Transport callbacks must call [received] on one dispatcher. */
 internal class ConnectionCoordinator(private val scope: CoroutineScope, private val local: () -> DeviceIdentity?) {
@@ -23,38 +27,108 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     private var session: UUID? = null
     private var request = 0L
     private var timeout: Job? = null
+    private var remoteOutcome: ConnectionPhase? = null
 
-    fun connected(link: ConnectionTransport) { if (transport != null) { link.close(); return }; transport = link; mutable.value = ConnectionState(ConnectionPhase.PREPARING) }
+    fun connecting(link: ConnectionTransport) {
+        transport = link
+        mutable.value = ConnectionState(ConnectionPhase.CONNECTING)
+        armTimeout()
+    }
+
+    fun connected(link: ConnectionTransport) {
+        if (transport != null && transport !== link) { link.close(); return }
+        transport = link
+        mutable.value = ConnectionState(ConnectionPhase.PREPARING)
+        armTimeout()
+    }
     fun requestConnection() {
         val identity = local() ?: return fail("Local identity unavailable")
         if (state.value.phase != ConnectionPhase.PREPARING || transport == null) return
         session = UUID.randomUUID(); request = UUID.randomUUID().leastSignificantBits
         val payload = identity.username.toByteArray(StandardCharsets.UTF_8)
-        if (payload.size !in 1..128 || !send(ConnectionControlProtocol.Type.REQUEST, payload)) return
+        if (payload.size !in 1..128 || !send(ConnectionControlProtocol.Type.REQUEST, payload)) return fail("Could not send connection request")
         mutable.value = ConnectionState(ConnectionPhase.OUTGOING_PENDING)
         armTimeout()
     }
     fun accept() {
         if (state.value.phase != ConnectionPhase.INCOMING_PENDING) return
-        timeout?.cancel(); if (!send(ConnectionControlProtocol.Type.ACCEPT)) return
+        timeout?.cancel(); if (!send(ConnectionControlProtocol.Type.ACCEPT)) return fail("Could not send connection approval")
         mutable.value = ConnectionState(ConnectionPhase.EXCHANGING_IDENTITY)
         sendIdentity()
         armTimeout()
     }
-    fun reject() { if (state.value.phase == ConnectionPhase.INCOMING_PENDING) { send(ConnectionControlProtocol.Type.REJECT); close(ConnectionPhase.REJECTED) } }
-    fun cancel() { if (transport == null) return; send(ConnectionControlProtocol.Type.CANCEL); close(ConnectionPhase.DISCONNECTED) }
-    fun disconnected() { close(ConnectionPhase.DISCONNECTED) }
+    fun reject() {
+        if (state.value.phase == ConnectionPhase.INCOMING_PENDING) {
+            terminate(ConnectionControlProtocol.Type.REJECT, ConnectionPhase.REJECTED)
+        }
+    }
+
+    fun cancel() {
+        if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) {
+            terminate(ConnectionControlProtocol.Type.CANCEL, ConnectionPhase.DISCONNECTED)
+        }
+    }
+
+    fun disconnect() {
+        if (state.value.phase == ConnectionPhase.APPROVED) {
+            terminate(ConnectionControlProtocol.Type.DISCONNECT, ConnectionPhase.DISCONNECTED)
+        }
+    }
+
+    fun disconnected() {
+        if (transport == null) return
+        when {
+            remoteOutcome != null -> close(checkNotNull(remoteOutcome))
+            state.value.finishing -> fail("Bluetooth disconnected before the action could be confirmed")
+            else -> fail("Bluetooth connection was lost")
+        }
+    }
+
+    private fun terminate(type: ConnectionControlProtocol.Type, outcome: ConnectionPhase) {
+        if (state.value.finishing) return
+        val link = transport ?: return
+        val id = session ?: return
+        timeout?.cancel()
+        val pending = if (outcome == ConnectionPhase.REJECTED) outcome else when (type) {
+            ConnectionControlProtocol.Type.CANCEL -> ConnectionPhase.CANCELLING
+            else -> ConnectionPhase.DISCONNECTING
+        }
+        mutable.value = ConnectionState(pending, finishing = true)
+        timeout = scope.launch {
+            delay(5_000)
+            if (transport === link && state.value.finishing) fail("Bluetooth could not confirm the action")
+        }
+        val frame = ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(type, id, request))
+        val queued = link.sendTerminal(frame) { sent ->
+            if (transport === link && state.value.finishing) {
+                if (sent) close(outcome) else fail("Bluetooth could not send the action")
+            }
+        }
+        if (!queued && transport === link) fail("Bluetooth could not send the action")
+    }
     fun failed(reason: String) { fail(reason) }
     fun received(raw: ByteArray) {
+        if (state.value.finishing) return
         val frame = ConnectionControlProtocol.decode(raw) ?: return fail("Invalid control frame")
-        if (session != null && frame.sessionId != session) return
+        if (session != null && (frame.sessionId != session || frame.requestId != request)) return
         when (frame.type) {
             ConnectionControlProtocol.Type.REQUEST -> incoming(frame)
             ConnectionControlProtocol.Type.ACCEPT -> if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) { timeout?.cancel(); mutable.value = ConnectionState(ConnectionPhase.EXCHANGING_IDENTITY); sendIdentity(); armTimeout() }
-            ConnectionControlProtocol.Type.REJECT -> if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) close(ConnectionPhase.REJECTED)
+            ConnectionControlProtocol.Type.REJECT -> if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) receiveTerminal(ConnectionPhase.REJECTED)
             ConnectionControlProtocol.Type.IDENTITY -> identity(frame)
             ConnectionControlProtocol.Type.COMPLETE -> if (state.value.phase == ConnectionPhase.EXCHANGING_IDENTITY && state.value.peer != null) { timeout?.cancel(); mutable.value = state.value.copy(phase = ConnectionPhase.APPROVED) }
-            ConnectionControlProtocol.Type.CANCEL, ConnectionControlProtocol.Type.DISCONNECT -> close(ConnectionPhase.DISCONNECTED)
+            ConnectionControlProtocol.Type.CANCEL -> if (state.value.phase in setOf(ConnectionPhase.INCOMING_PENDING, ConnectionPhase.EXCHANGING_IDENTITY)) receiveTerminal(ConnectionPhase.DISCONNECTED)
+            ConnectionControlProtocol.Type.DISCONNECT -> if (state.value.phase == ConnectionPhase.APPROVED) receiveTerminal(ConnectionPhase.DISCONNECTED)
+        }
+    }
+    private fun receiveTerminal(outcome: ConnectionPhase) {
+        remoteOutcome = outcome
+        mutable.value = ConnectionState(outcome, finishing = true)
+        timeout?.cancel()
+        // The sender releases the link after its final write or notification completes.
+        timeout = scope.launch {
+            delay(5_000)
+            if (remoteOutcome == outcome) close(outcome)
         }
     }
     private fun incoming(frame: ConnectionControlProtocol.Frame) {
@@ -82,5 +156,5 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     }
     private fun armTimeout() { timeout?.cancel(); timeout = scope.launch { delay(30_000); if (state.value.phase !in setOf(ConnectionPhase.APPROVED, ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED)) fail("Connection request timed out") } }
     private fun fail(reason: String) { close(ConnectionPhase.FAILED, reason) }
-    private fun close(phase: ConnectionPhase, error: String? = null) { timeout?.cancel(); timeout = null; transport?.close(); transport = null; session = null; mutable.value = ConnectionState(phase, error = error) }
+    private fun close(phase: ConnectionPhase, error: String? = null) { timeout?.cancel(); timeout = null; val link = transport; transport = null; session = null; remoteOutcome = null; mutable.value = ConnectionState(phase, error = error); link?.close() }
 }

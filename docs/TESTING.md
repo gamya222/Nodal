@@ -74,14 +74,20 @@ The targeted run passed all 15 tests across the protocol, session and token-prov
 
 Use the corrected APK on both phones. Start A and then B, and confirm A shows exactly one peer. Quickly stop and restart B while A is still scanning, keeping each gap below 15 seconds. Repeat and verify the same row continues to receive updates. Stop B early enough that A has more than 15 seconds left in its own session, then check that the row expires while A is still scanning.
 
-## Phase 3 automated and physical acceptance
+## Phase 3 automated and physical acceptance — passed
 
-JVM coverage exercises bounded control-frame encoding, malformed rejection, fragmentation/reassembly, request cancellation, stale-session isolation, rejection, incoming explicit-decision behavior, and approval only after identity exchange plus completion acknowledgement. Android GATT API behavior and two-device transport exchange remain unverified until physical acceptance.
+JVM coverage exercises bounded control-frame encoding, malformed rejection, fragmentation/reassembly, request cancellation, stale-session isolation, rejection, incoming explicit-decision behavior, and approval only after identity exchange plus completion acknowledgement. The tests use fakes for Android GATT. The two-device checks below supplement this coverage.
 
 The production notification queue has deterministic JVM coverage for callback sequencing, stale-peer callbacks, immediate submission failure and timeout. A failed notification transport is conservatively invalidated until GATT disconnect, preventing same-peer delayed callback ambiguity.
 
 `BleConnectionFacadeTest` uses the production client/server port contracts with fakes to cover incoming ownership, readiness gating, stale callbacks, cancellation, disconnect cleanup and foreground Bluetooth-loss termination.
 
-The final targeted Phase 3 JVM run executed 13 connection, queue and facade tests with zero failures or skips. Incremental debug assembly and lint passed. Two-device acceptance remains pending.
+The stabilization run passed 17 targeted connection, queue and facade tests with zero failures or skips. Incremental debug assembly and lint passed. Lint reported zero errors and eight existing warnings. The developer manually accepted the corrected build on two Android devices.
 
 Two-device procedure: discover mutually, request from A to B, verify B sees an incoming request, accept and verify both show the exchanged peer display name, then disconnect from either device. Repeat rejection and requester cancellation. Confirm an active connection survives discovery timeout, and Bluetooth disablement or permission loss ends it safely. No claim of encrypted, verified, or persistent trust is made.
+
+### Phase 3 stabilization evidence
+
+Both phones discovered each other, approved requests, and kept an approved connection after discovery expired. Recipient-side disconnect cleared both screens, and the phones exchanged another request within the original discovery session. Requester cancellation cleared the receiving screen. Duplicate Accept taps produced one approved connection. Disabling Bluetooth cleared the approved connection, and Bluetooth was restored afterward. In a near-simultaneous request test on the final build, one phone reported the collision and the other showed rejection. Neither remained waiting for a decision in those samples.
+
+Timing used a single host stopwatch and ADB UI snapshots. Before the changes, rejection was already visible on the requester at its first sample (2.47 s) and the requester still showed Connected at its first sample after recipient disconnect (2.54 s). After the changes, rejection was visible by 2.51 s and deliberate disconnect by 2.59 s. These are UI observation times, including the ADB dump overhead. The two rejection samples do not establish a latency improvement. The measurements do not isolate wire latency or demonstrate sub-second response. Unexpected link loss still depends on Android reporting disconnection.

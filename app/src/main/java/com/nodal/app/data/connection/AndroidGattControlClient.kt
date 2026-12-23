@@ -9,6 +9,8 @@ import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.os.Handler
+import android.os.Looper
 import com.nodal.app.domain.connection.ControlFragments
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.ArrayDeque
@@ -25,7 +27,10 @@ internal class AndroidGattControlClient @Inject constructor(
     private var gatt: BluetoothGatt? = null
     private var writer: BluetoothGattCharacteristic? = null
     private var listener: Listener? = null
-    private val queue = ArrayDeque<ByteArray>()
+    private data class Write(val bytes: ByteArray, val finished: ((Boolean) -> Unit)? = null)
+    private val queue = ArrayDeque<Write>()
+    private val handler = Handler(Looper.getMainLooper())
+    private var writingCompletion: ((Boolean) -> Unit)? = null
     private var writing = false
     private val receiver = ControlFragments.Reassembler()
 
@@ -36,12 +41,19 @@ internal class AndroidGattControlClient @Inject constructor(
         val device = endpoints.resolve(token, SystemClock.elapsedRealtime()) ?: return fail("Nearby device is no longer available")
         try { gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE) } catch (_: SecurityException) { fail("Bluetooth permission is required") } catch (_: RuntimeException) { fail("Bluetooth connection failed") }
     }
-    override fun send(fragment: ByteArray): Boolean { if (writer == null || gatt == null || fragment.isEmpty()) return false; queue += fragment; writeNext(); return true }
-    override fun close() { queue.clear(); writing = false; writer = null; try { if (permitted()) gatt?.close() } catch (_: SecurityException) { } ; gatt = null; receiver.clear(); listener = null }
+    override fun send(fragment: ByteArray): Boolean = enqueue(Write(fragment))
+    override fun sendTerminal(fragment: ByteArray, finished: (Boolean) -> Unit): Boolean = enqueue(Write(fragment, finished))
+    private fun enqueue(item: Write): Boolean {
+        if (writer == null || gatt == null || item.bytes.isEmpty()) return false
+        queue += item
+        writeNext()
+        return true
+    }
+    override fun close() { queue.clear(); writing = false; writingCompletion = null; writer = null; try { if (permitted()) gatt?.close() } catch (_: SecurityException) { } ; gatt = null; receiver.clear(); listener = null }
     private fun writeNext() {
         if (writing || queue.isEmpty()) return
         val characteristic = writer ?: return fail("Control channel is unavailable")
-        val value = queue.removeFirst(); characteristic.value = value; characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        val value = queue.removeFirst(); writingCompletion = value.finished; characteristic.value = value.bytes; characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         writing = true
         try { if (!permitted() || gatt?.writeCharacteristic(characteristic) != true) fail("Control write failed") } catch (_: SecurityException) { fail("Bluetooth permission is required") }
     }
@@ -54,7 +66,8 @@ internal class AndroidGattControlClient @Inject constructor(
             else if (newState == BluetoothGatt.STATE_DISCONNECTED) { val current = listener; close(); current?.disconnected() }
         }
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (gatt !== this@AndroidGattControlClient.gatt || status != BluetoothGatt.GATT_SUCCESS) return fail("Service discovery failed")
+            if (gatt !== this@AndroidGattControlClient.gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS) return fail("Service discovery failed")
             val service = gatt.getService(NodalGattControlServer.SERVICE_UUID) ?: return fail("Nodal control service unavailable")
             writer = service.getCharacteristic(NodalGattControlServer.CLIENT_TO_SERVER_UUID) ?: return fail("Nodal control write unavailable")
             val notify = service.getCharacteristic(NodalGattControlServer.SERVER_TO_CLIENT_UUID) ?: return fail("Nodal control notifications unavailable")
@@ -68,12 +81,26 @@ internal class AndroidGattControlClient @Inject constructor(
             if (status != BluetoothGatt.GATT_SUCCESS) fail("Notification subscription failed") else listener?.ready()
         }
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            if (gatt !== this@AndroidGattControlClient.gatt || characteristic.uuid != NodalGattControlServer.CLIENT_TO_SERVER_UUID) return
-            writing = false; if (status != BluetoothGatt.GATT_SUCCESS) fail("Control write failed") else writeNext()
+            handler.post {
+                if (gatt !== this@AndroidGattControlClient.gatt ||
+                    characteristic.uuid != NodalGattControlServer.CLIENT_TO_SERVER_UUID) return@post
+                val completion = writingCompletion
+                writingCompletion = null
+                writing = false
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    fail("Control write failed")
+                } else {
+                    completion?.invoke(true)
+                    writeNext()
+                }
+            }
         }
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             if (gatt !== this@AndroidGattControlClient.gatt || characteristic.uuid != NodalGattControlServer.SERVER_TO_CLIENT_UUID) return
-            receiver.accept(characteristic.value ?: return)?.let { listener?.frame(it) }
+            val bytes = characteristic.value?.copyOf() ?: return
+            handler.post {
+                if (gatt === this@AndroidGattControlClient.gatt) receiver.accept(bytes)?.let { listener?.frame(it) }
+            }
         }
     }
     private fun permitted() = context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED

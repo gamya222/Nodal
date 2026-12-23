@@ -26,6 +26,34 @@ class ConnectionCoordinatorTest {
         coordinator.cancel()
         assertEquals(ConnectionPhase.DISCONNECTED, coordinator.state.value.phase); assertTrue(link.closed)
     }
+    @Test fun rejectionPublishesImmediatelyAndWaitsForTransmissionBeforeClosing() = runTest {
+        var completed: ((Boolean) -> Unit)? = null
+        var closed = false
+        val link = object : ConnectionTransport {
+            override fun send(frame: ByteArray) = error("Expected only terminal transmission")
+            override fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean {
+                assertEquals(ConnectionControlProtocol.Type.REJECT, ConnectionControlProtocol.decode(frame)?.type)
+                completed = finished
+                return true
+            }
+            override fun close() { closed = true }
+        }
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        coordinator.connected(link)
+        coordinator.received(ConnectionControlProtocol.encode(
+            ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REQUEST, UUID.randomUUID(), 4, "Peer".toByteArray()),
+        ))
+        coordinator.reject()
+        coordinator.accept()
+        coordinator.reject()
+        assertEquals(ConnectionPhase.REJECTED, coordinator.state.value.phase)
+        assertTrue(coordinator.state.value.finishing)
+        assertEquals(false, closed)
+        checkNotNull(completed)(true)
+        assertTrue(closed)
+        assertEquals(false, coordinator.state.value.finishing)
+    }
+
     @Test fun staleSessionFrameIsIgnored() = runTest {
         val coordinator = ConnectionCoordinator(backgroundScope) { identity }
         val link = Link(); coordinator.connected(link); coordinator.requestConnection()
