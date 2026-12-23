@@ -1,5 +1,8 @@
 package com.nodal.app.presentation.screens.discovery
 
+import com.nodal.app.data.messaging.Messages
+import com.nodal.app.data.messaging.Conversation
+import com.nodal.app.domain.messaging.DeliveryCoordinator
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -66,6 +69,7 @@ import kotlinx.coroutines.flow.collect
 
 @HiltViewModel
 internal class NearbyDevicesViewModel @Inject constructor(
+    val messages: Messages,
     private val radio: AndroidDiscoveryRadio,
     server: NodalGattControlServer,
     client: AndroidGattControlClient,
@@ -75,8 +79,12 @@ internal class NearbyDevicesViewModel @Inject constructor(
     val classifier: PermissionStateClassifier,
     val history: PermissionRequestHistoryRepository,
 ) : ViewModel() {
-    private var localIdentity: DeviceIdentity? = null
+    var localIdentity by mutableStateOf<DeviceIdentity?>(null)
+        private set
     val connection = BleConnectionFacade(viewModelScope, server, client) { localIdentity }
+    val delivery = DeliveryCoordinator(viewModelScope, messages, { localIdentity?.deviceId }, connection.state, connection::transmit,
+        onWriteTimeout = connection::messageWriteTimedOut)
+    init { connection.messagingReceiver(delivery::receive) }
     val required = resolver.resolve(Build.VERSION.SDK_INT).filter { it.permission.startsWith("android.permission.BLUETOOTH_") }
     private val session = DiscoverySession(radio, viewModelScope, SystemClock::elapsedRealtime, tokens)
     val state = session.state
@@ -165,6 +173,14 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
             owner.lifecycle.removeObserver(observer)
             viewModel.pause()
         }
+    }
+    val ownerId = viewModel.localIdentity?.deviceId?.toString().orEmpty()
+    val conversations by remember(ownerId) { viewModel.messages.conversations(ownerId) }.collectAsStateWithLifecycle(emptyList())
+    var selected by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    val chat = conversations.firstOrNull { it.peer == selected }
+    if (chat != null) {
+        ChatScreen(viewModel, chat) { selected = null }
+        return
     }
     val requested = history?.getOrNull()
     val permissionStates = viewModel.required.map { requirement ->
@@ -264,6 +280,13 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                         else -> Unit
                     }
                 }
+            }
+            if (connection.phase == ConnectionPhase.APPROVED && connection.messagingSession == null) item {
+                Text("This peer needs a messaging-compatible Nodal version.")
+            }
+            if (conversations.isNotEmpty()) item { Text("Conversations", style = MaterialTheme.typography.titleMedium) }
+            items(conversations, key = { it.peer }) { conversation ->
+                TextButton(onClick = { selected = conversation.peer }) { Text("Chat with " + conversation.name) }
             }
             items(state.peers, key = { it.token }) { peer ->
                 val label = remember(peer.token) { peer.token.toULong().toString(16).padStart(16, '0') }

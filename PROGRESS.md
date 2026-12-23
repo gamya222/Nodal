@@ -2,7 +2,9 @@
 
 ## Current phase
 
-Phase 3 — BLE connection and approval stabilization complete. Two-device physical acceptance passed.
+Phase 4 — Direct offline messaging complete. Two-device messaging and keyboard layout acceptance passed.
+
+Room persists history and queued messages. On two phones, bidirectional BLE delivery worked offline, and a queued message survived relaunch and delivered after fresh approval. Both phones kept the header, Send button and latest message visible when opening and closing the keyboard.
 
 ## Completed
 

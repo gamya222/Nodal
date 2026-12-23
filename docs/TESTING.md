@@ -91,3 +91,19 @@ Two-device procedure: discover mutually, request from A to B, verify B sees an i
 Both phones discovered each other, approved requests, and kept an approved connection after discovery expired. Recipient-side disconnect cleared both screens, and the phones exchanged another request within the original discovery session. Requester cancellation cleared the receiving screen. Duplicate Accept taps produced one approved connection. Disabling Bluetooth cleared the approved connection, and Bluetooth was restored afterward. In a near-simultaneous request test on the final build, one phone reported the collision and the other showed rejection. Neither remained waiting for a decision in those samples.
 
 Timing used a single host stopwatch and ADB UI snapshots. Before the changes, rejection was already visible on the requester at its first sample (2.47 s) and the requester still showed Connected at its first sample after recipient disconnect (2.54 s). After the changes, rejection was visible by 2.51 s and deliberate disconnect by 2.59 s. These are UI observation times, including the ADB dump overhead. The two rejection samples do not establish a latency improvement. The measurements do not isolate wire latency or demonstrate sub-second response. Unexpected link loss still depends on Android reporting disconnection.
+
+## Phase 4 direct messaging and keyboard layout — accepted
+
+Run the directly affected JVM suites and incremental APK and lint checks:
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests 'com.nodal.app.domain.messaging.*' --tests 'com.nodal.app.domain.connection.*' --tests 'com.nodal.app.data.connection.*' assembleDebug assembleDebugAndroidTest lintDebug
+```
+
+Run `com.nodal.app.data.messaging.MessageDeliveryTest` on an authorized Android device. The tests use real Room databases for reopen, uniqueness, conflicting duplicates, failed writes and interrupted delivery. They use controlled transport callbacks to exercise acknowledgement loss and mismatched session or peer IDs.
+
+The first two-phone run used the existing approved BLE link with Wi-Fi and mobile data disabled. Both phones displayed the other phone's sample message and the sender showed Delivered. Additional samples arrived, leaving and reopening chat preserved approval, and a message created after disconnect showed Queued. On the final build, a fresh offline sample remained queued after force-stop and cold launch. After approval, the receiving phone displayed one copy and the sender showed Delivered for that message. Tapping Send with a 453-byte draft left it unchanged. Network settings were restored after the offline runs.
+
+Final validation passed 21 targeted JVM tests, four on-device Room and delivery tests, debug APK assembly, Android test APK assembly, and lint with zero errors and eight warnings. Unicode and emoji passed automated codec and database coverage. Controlled delivery tests covered interrupted writes and lost acknowledgements.
+
+The developer accepted Phase 4 messaging and the keyboard correction on two Android phones. With the keyboard open, the composer met the keyboard edge. The header, Send button and latest message remained visible through opening and closing. After the layout change, incremental debug assembly and lint passed with zero errors and eight existing warnings.

@@ -66,6 +66,38 @@ class ConnectionCoordinatorTest {
         coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REJECT, request.sessionId, request.requestId)))
         assertEquals(ConnectionPhase.REJECTED, coordinator.state.value.phase)
     }
+    @Test fun messagingRequiresNegotiationApprovalAndMatchingSessionAndEndpoints() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        val link = Link()
+        coordinator.connected(link)
+        coordinator.requestConnection()
+        val request = ConnectionControlProtocol.decode(link.sent.single())!!
+        val peer = UUID.randomUUID()
+        val payload = com.nodal.app.domain.messaging.MessageEnvelope(UUID.randomUUID(), peer, identity.deviceId, 1, "sample")
+        fun inject(type: ConnectionControlProtocol.Type, data: ByteArray) {
+            coordinator.received(ConnectionControlProtocol.encode(request.copy(type = type, payload = data)))
+        }
+        var accepted = 0
+        coordinator.onMessage = { _, _ -> accepted++ }
+        inject(ConnectionControlProtocol.Type.TEXT_MESSAGE, payload.encode())
+        assertEquals(0, accepted)
+        inject(ConnectionControlProtocol.Type.ACCEPT, byteArrayOf())
+        inject(ConnectionControlProtocol.Type.IDENTITY, "$peer|Peer".encodeToByteArray())
+        inject(ConnectionControlProtocol.Type.TEXT_MESSAGE, payload.encode())
+        assertEquals(0, accepted)
+        inject(ConnectionControlProtocol.Type.COMPLETE, byteArrayOf(1))
+        inject(ConnectionControlProtocol.Type.TEXT_MESSAGE, payload.copy(recipient = UUID.randomUUID()).encode())
+        inject(ConnectionControlProtocol.Type.TEXT_MESSAGE, payload.copy(sender = UUID.randomUUID()).encode())
+        coordinator.received(ConnectionControlProtocol.encode(request.copy(sessionId = UUID.randomUUID(),
+            type = ConnectionControlProtocol.Type.TEXT_MESSAGE, payload = payload.encode())))
+        assertEquals(0, accepted)
+        inject(ConnectionControlProtocol.Type.TEXT_MESSAGE, payload.encode())
+        assertEquals(1, accepted)
+        coordinator.disconnect()
+        inject(ConnectionControlProtocol.Type.TEXT_MESSAGE, payload.encode())
+        assertEquals(1, accepted)
+    }
+
     @Test fun incomingRequestRequiresExplicitAcceptance() = runTest {
         val coordinator = ConnectionCoordinator(backgroundScope) { identity }; val link = Link(); coordinator.connected(link)
         val session = UUID.randomUUID(); coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REQUEST, session, 4, "Peer".toByteArray())))

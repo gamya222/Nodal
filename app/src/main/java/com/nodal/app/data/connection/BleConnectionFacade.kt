@@ -1,5 +1,7 @@
 package com.nodal.app.data.connection
 
+import com.nodal.app.domain.messaging.MessageEnvelope
+import java.util.UUID
 import com.nodal.app.domain.connection.ConnectionCoordinator
 import com.nodal.app.domain.connection.ConnectionControlProtocol
 import com.nodal.app.domain.connection.ConnectionPhase
@@ -21,6 +23,13 @@ internal class BleConnectionFacade(
 ) {
     private val coordinator = ConnectionCoordinator(scope, localIdentity)
     val state: StateFlow<ConnectionState> = coordinator.state
+    fun messagingReceiver(receiver: (UUID, MessageEnvelope) -> Unit) { coordinator.onMessage = receiver }
+    fun transmit(session: UUID, envelope: MessageEnvelope, completed: (Boolean) -> Unit) =
+        coordinator.transmitMessage(session, envelope, completed)
+
+    fun messageWriteTimedOut(session: UUID) {
+        if (state.value.messagingSession == session) coordinator.failed("Message transmission timed out. Reconnect to retry.")
+    }
     private val generation = AtomicInteger()
     private var serverPeer: String? = null
     private var messageId = 0

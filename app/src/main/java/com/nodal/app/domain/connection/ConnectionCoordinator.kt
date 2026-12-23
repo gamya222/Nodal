@@ -1,6 +1,7 @@
 package com.nodal.app.domain.connection
 
 import com.nodal.app.domain.model.DeviceIdentity
+import com.nodal.app.domain.messaging.MessageEnvelope
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
@@ -12,7 +13,7 @@ import kotlinx.coroutines.launch
 
 internal enum class ConnectionPhase { DISCONNECTED, CONNECTING, PREPARING, OUTGOING_PENDING, INCOMING_PENDING, EXCHANGING_IDENTITY, APPROVED, REJECTED, CANCELLING, DISCONNECTING, FAILED }
 internal data class PeerIdentity(val deviceId: UUID, val username: String)
-internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null, val finishing: Boolean = false)
+internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null, val finishing: Boolean = false, val messagingSession: UUID? = null)
 internal interface ConnectionTransport : AutoCloseable {
     fun send(frame: ByteArray): Boolean
     fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean =
@@ -28,6 +29,19 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     private var request = 0L
     private var timeout: Job? = null
     private var remoteOutcome: ConnectionPhase? = null
+
+    var onMessage: (UUID, MessageEnvelope) -> Unit = { _, _ -> }
+
+    fun transmitMessage(expected: UUID, envelope: MessageEnvelope, completed: (Boolean) -> Unit): Boolean {
+        val s = state.value
+        if (s.phase != ConnectionPhase.APPROVED || s.messagingSession != expected ||
+            envelope.sender != local()?.deviceId || envelope.recipient != s.peer?.deviceId) return false
+        val type = if (envelope.text == null) ConnectionControlProtocol.Type.DELIVERY_ACK else ConnectionControlProtocol.Type.TEXT_MESSAGE
+        val frame = ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(type, expected, request, envelope.encode()))
+        return transport?.sendTerminal(frame) { success ->
+            if (state.value.messagingSession == expected) completed(success)
+        } == true
+    }
 
     fun connecting(link: ConnectionTransport) {
         transport = link
@@ -116,7 +130,13 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
             ConnectionControlProtocol.Type.ACCEPT -> if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) { timeout?.cancel(); mutable.value = ConnectionState(ConnectionPhase.EXCHANGING_IDENTITY); sendIdentity(); armTimeout() }
             ConnectionControlProtocol.Type.REJECT -> if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) receiveTerminal(ConnectionPhase.REJECTED)
             ConnectionControlProtocol.Type.IDENTITY -> identity(frame)
-            ConnectionControlProtocol.Type.COMPLETE -> if (state.value.phase == ConnectionPhase.EXCHANGING_IDENTITY && state.value.peer != null) { timeout?.cancel(); mutable.value = state.value.copy(phase = ConnectionPhase.APPROVED) }
+            ConnectionControlProtocol.Type.COMPLETE -> if (state.value.phase == ConnectionPhase.EXCHANGING_IDENTITY && state.value.peer != null) { timeout?.cancel(); mutable.value = state.value.copy(phase = ConnectionPhase.APPROVED, messagingSession = session.takeIf { frame.payload.contentEquals(byteArrayOf(1)) }) }
+            ConnectionControlProtocol.Type.TEXT_MESSAGE, ConnectionControlProtocol.Type.DELIVERY_ACK -> {
+                val s = state.value
+                if (s.phase != ConnectionPhase.APPROVED || s.messagingSession != frame.sessionId) return
+                val envelope = MessageEnvelope.decode(frame.payload, frame.type == ConnectionControlProtocol.Type.DELIVERY_ACK) ?: return
+                if (envelope.sender == s.peer?.deviceId && envelope.recipient == local()?.deviceId) onMessage(frame.sessionId, envelope)
+            }
             ConnectionControlProtocol.Type.CANCEL -> if (state.value.phase in setOf(ConnectionPhase.INCOMING_PENDING, ConnectionPhase.EXCHANGING_IDENTITY)) receiveTerminal(ConnectionPhase.DISCONNECTED)
             ConnectionControlProtocol.Type.DISCONNECT -> if (state.value.phase == ConnectionPhase.APPROVED) receiveTerminal(ConnectionPhase.DISCONNECTED)
         }
@@ -148,7 +168,7 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         val id = values.getOrNull(0)?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: return fail("Invalid peer identity")
         val name = values.getOrNull(1)?.trim().orEmpty()
         if (name.isBlank() || name.codePointCount(0, name.length) !in 2..32 || id == local()?.deviceId) return fail("Invalid peer identity")
-        mutable.value = mutable.value.copy(peer = PeerIdentity(id, name)); send(ConnectionControlProtocol.Type.COMPLETE)
+        mutable.value = mutable.value.copy(peer = PeerIdentity(id, name)); send(ConnectionControlProtocol.Type.COMPLETE, byteArrayOf(1))
     }
     private fun send(type: ConnectionControlProtocol.Type, payload: ByteArray = byteArrayOf()): Boolean {
         val id = session ?: return false
