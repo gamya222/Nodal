@@ -26,6 +26,7 @@ class DiscoverySessionTest {
         lateinit var advertisingFailure: (DiscoveryException) -> Unit
         lateinit var ready: () -> Unit
         var token = 0L
+        var advertisementWindow = 0L
 
         override fun blockingIssue() = issue
 
@@ -37,10 +38,11 @@ class DiscoverySessionTest {
             return AutoCloseable { scanStops++ }
         }
 
-        override fun advertise(token: Long, ready: () -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable {
+        override fun advertise(token: Long, windowMs: Long, ready: () -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable {
             advertisingStartError?.let { throw it }
             advertisingStarts++
             this.token = token
+            advertisementWindow = windowMs
             this.ready = ready
             advertisingFailure = failure
             return AutoCloseable { advertisingStops++ }
@@ -77,6 +79,23 @@ class DiscoverySessionTest {
         assertEquals(1, radio.advertisingStops)
         assertEquals(DiscoveryPhase.STOPPED, session.state.value.phase)
         assertTrue(session.state.value.canStart)
+    }
+
+    @Test fun recoveryWindowCanSeeLatePeerAndClosesWithoutRestarting() = runTest {
+        val radio = Radio()
+        val session = session(radio)
+        session.start(45_000)
+        radio.ready()
+        assertEquals(45_000L, radio.advertisementWindow)
+        advanceTimeBy(32_000)
+        radio.observe(200, -70)
+        assertEquals(200L, session.state.value.peers.single().token)
+        advanceTimeBy(13_000)
+        runCurrent()
+        assertEquals(DiscoveryPhase.EXPIRED, session.state.value.phase)
+        assertEquals(1, radio.scanStarts)
+        assertEquals(1, radio.scanStops)
+        assertEquals(1, radio.advertisingStops)
     }
 
     @Test fun registryMergesObservationsIgnoresSelfAndExpiresFromLastSeen() = runTest {

@@ -6,6 +6,7 @@ import com.nodal.app.domain.connection.ConnectionCoordinator
 import com.nodal.app.domain.connection.ConnectionControlProtocol
 import com.nodal.app.domain.connection.ConnectionPhase
 import com.nodal.app.domain.connection.ConnectionState
+import com.nodal.app.domain.connection.TransportKind
 import com.nodal.app.domain.connection.ConnectionTransport
 import com.nodal.app.domain.connection.ControlFragments
 import com.nodal.app.domain.model.DeviceIdentity
@@ -38,11 +39,19 @@ internal class BleConnectionFacade(
     private var wifiLink: ConnectionTransport? = null
     val usingWifiDirect get() = wifiLink != null
 
+    private var wifiTarget: UUID? = null
+    var expectedIncomingPeer: UUID? = null
+
+    fun requestWifi(target: UUID?, request: () -> Unit) {
+        wifiTarget = target
+        try { request() } finally { wifiTarget = null }
+    }
+
     val wifiListener = object : WifiDirectRadio.Listener {
         override fun reserve(link: ConnectionTransport): Boolean {
             if (state.value.phase !in idlePhases || state.value.finishing) return false
             wifiLink = link
-            coordinator.connecting(link)
+            coordinator.connecting(link, wifiTarget ?: expectedIncomingPeer, TransportKind.WIFI_DIRECT)
             return true
         }
 
@@ -59,6 +68,7 @@ internal class BleConnectionFacade(
         override fun ended(link: ConnectionTransport, reason: String) {
             if (wifiLink !== link) return
             wifiLink = null
+            if (!coordinator.owns(link)) return
             if (state.value.finishing) coordinator.disconnected()
             else if (state.value.phase !in idlePhases) coordinator.failed(reason)
         }
@@ -77,7 +87,7 @@ internal class BleConnectionFacade(
             } else if (frame?.type == ConnectionControlProtocol.Type.REQUEST &&
                 phase in idlePhases && !state.value.finishing) {
                 serverPeer = inbound.peer
-                coordinator.connected(ServerTransport(inbound.peer))
+                coordinator.connected(ServerTransport(inbound.peer), TransportKind.BLE, expectedIncomingPeer)
                 coordinator.received(inbound.value)
             }
         } }
@@ -105,13 +115,13 @@ internal class BleConnectionFacade(
         if (!queued) finish()
     }
 
-    fun requestConnection(token: Long) {
+    fun requestConnection(token: Long, target: UUID? = null) {
         if (state.value.phase !in idlePhases || state.value.finishing) return
         val current = generation.incrementAndGet()
         serverPeer = null
         collisionPending = false
         val link = ClientTransport()
-        coordinator.connecting(link)
+        coordinator.connecting(link, target, TransportKind.BLE)
         client.connect(token, object : AndroidGattControlClient.Listener {
             override fun ready() = dispatch {
                 if (state.value.phase == ConnectionPhase.CONNECTING) {
@@ -131,8 +141,8 @@ internal class BleConnectionFacade(
     fun accept() = coordinator.accept()
     fun reject() = coordinator.reject()
     fun cancel() {
-        if (usingWifiDirect && state.value.phase == ConnectionPhase.CONNECTING) {
-            coordinator.failed("Wi-Fi Direct connection cancelled")
+        if (state.value.phase in setOf(ConnectionPhase.CONNECTING, ConnectionPhase.PREPARING)) {
+            coordinator.failed("Connection cancelled")
         } else coordinator.cancel()
     }
     fun disconnect() = coordinator.disconnect()

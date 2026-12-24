@@ -72,7 +72,9 @@ internal class DeliveryCoordinator(
                                 messages.transition(row.seq, "SENDING", "SENT")
                                 if (withTimeoutOrNull(ackTimeoutMs) {
                                         messages.status(row.seq).first { it == "DELIVERED" }
-                                    } != null) break
+                                    } != null) {
+                                    break
+                                }
                             }
                             val next = if (attempt == MAX_ATTEMPTS) "RETRY_REQUIRED" else "QUEUED"
                             if (messages.transition(row.seq, if (sent) "SENT" else "SENDING", next) == 0) break

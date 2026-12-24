@@ -34,7 +34,7 @@ internal class DiscoveryException(val issue: DiscoveryIssue, val code: Int? = nu
 internal interface DiscoveryRadio {
     fun blockingIssue(): DiscoveryIssue?
     fun scan(result: (ByteArray?, Int?) -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable
-    fun advertise(token: Long, ready: () -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable
+    fun advertise(token: Long, windowMs: Long, ready: () -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable
 }
 
 internal enum class DiscoveryPhase { IDLE, STARTING, DISCOVERING, STOPPED, EXPIRED, FAILED }
@@ -78,7 +78,7 @@ internal class DiscoverySession(
     private val mutableState = MutableStateFlow(DiscoveryState())
     val state = mutableState.asStateFlow()
 
-    fun start() {
+    fun start(windowMs: Long = durationMs) {
         if (!scope.isActive || !state.value.canStart || run != null) return
         radio.blockingIssue()?.let {
             mutableState.value = DiscoveryState(DiscoveryPhase.FAILED, issue = it)
@@ -97,7 +97,7 @@ internal class DiscoverySession(
             if (state.value.scan == ScanStatus.OFF) {
                 mutableState.value = state.value.copy(scan = ScanStatus.REQUESTED)
             }
-            val advertiser = radio.advertise(current.token, { advertised(current) }, { fail(current, it) })
+            val advertiser = radio.advertise(current.token, windowMs, { advertised(current) }, { fail(current, it) })
             if (run !== current) {
                 advertiser.close()
                 return
@@ -105,7 +105,7 @@ internal class DiscoverySession(
             current.advertiser = advertiser
             current.deadline = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
-                    delay(durationMs)
+                    delay(windowMs)
                     if (run === current) finish(DiscoveryPhase.EXPIRED)
                 } finally {
                     if (run === current) finish(DiscoveryPhase.STOPPED)

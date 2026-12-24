@@ -17,7 +17,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
-import com.nodal.app.domain.discovery.DISCOVERY_DURATION_MS
 import com.nodal.app.domain.discovery.DiscoveryException
 import com.nodal.app.domain.discovery.DiscoveryIssue
 import com.nodal.app.domain.discovery.DiscoveryProtocol
@@ -149,6 +148,7 @@ internal class AndroidDiscoveryRadio @Inject constructor(
 
     override fun advertise(
         token: Long,
+        windowMs: Long,
         ready: () -> Unit,
         failure: (DiscoveryException) -> Unit,
     ): AutoCloseable = platformCall {
@@ -188,7 +188,7 @@ internal class AndroidDiscoveryRadio @Inject constructor(
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(true)
-            .setTimeout(DISCOVERY_DURATION_MS.toInt())
+            .setTimeout(windowMs.toInt())
             .build()
         val primary = AdvertiseData.Builder().addServiceUuid(uuid).build()
         val response = AdvertiseData.Builder().addServiceData(uuid, DiscoveryProtocol.encode(token)).build()

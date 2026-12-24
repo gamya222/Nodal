@@ -42,7 +42,15 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
             Text(conversation.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
             if (online) TextButton(onClick = vm.connection::disconnect) { Text("Disconnect") }
         }
-        Text(if (online) "Connected" else "Offline · Messages will queue")
+        Text(if (online) "Connected over ${connection.transport?.label ?: "approved transport"}" else "Offline · Messages will queue")
+        if (!online) {
+            vm.transportStatus?.let { Text(it) }
+            if (vm.automatic && !connection.finishing && connection.messagingSession == null &&
+                connection.phase in setOf(com.nodal.app.domain.connection.ConnectionPhase.DISCONNECTED,
+                    com.nodal.app.domain.connection.ConnectionPhase.FAILED, com.nodal.app.domain.connection.ConnectionPhase.REJECTED)) {
+                TextButton(onClick = { vm.autoConnect(java.util.UUID.fromString(conversation.peer)) }) { Text("Auto connect") }
+            }
+        }
         Text("Development chat · No end-to-end encryption", style = MaterialTheme.typography.bodySmall)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true) {
             items(rows, key = { it.seq }) { row ->

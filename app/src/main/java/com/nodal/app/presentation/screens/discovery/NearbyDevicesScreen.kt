@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
+import com.nodal.app.BuildConfig
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -66,7 +68,16 @@ import com.nodal.app.presentation.screens.connectivity.findActivity
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import java.util.UUID
+import com.nodal.app.domain.connection.TransportKind
+import com.nodal.app.domain.connection.TransportEndpoint
+import com.nodal.app.domain.connection.TransportCandidate
+import com.nodal.app.domain.connection.TransportPolicy
 
 @HiltViewModel
 internal class NearbyDevicesViewModel @Inject constructor(
@@ -76,7 +87,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
     client: AndroidGattControlClient,
     private val wifi: WifiDirectRadio,
     identityRepository: DeviceIdentityRepository,
-    tokens: DiscoveryTokenProvider,
+    private val tokens: DiscoveryTokenProvider,
     resolver: ConnectivityPermissionResolver,
     val classifier: PermissionStateClassifier,
     val history: PermissionRequestHistoryRepository,
@@ -97,15 +108,195 @@ internal class NearbyDevicesViewModel @Inject constructor(
     var issue by mutableStateOf<DiscoveryIssue?>(null)
         private set
     private var watcher: AutoCloseable? = null
+    private var wifiWatcher: AutoCloseable? = null
 
-    init { viewModelScope.launch { identityRepository.observe().collect { localIdentity = it.getOrNull() } } }
+    private companion object { const val BLE_RECOVERY_MS = 45_000L }
+    private val policy = TransportPolicy()
+    private var foreground = false
+    private var pendingEndpoint: TransportEndpoint? = null
+    private data class ApprovedLink(val peer: UUID, val kind: TransportKind, val requester: Boolean)
+    private var lastApproved: ApprovedLink? = null
+    private var discoveryLease: Long? = null
+
+    private fun ownDiscoveryHint(): Long = discoveryLease ?: tokens.sessionStarted().also { discoveryLease = it }
+    private val bleAvailable = MutableStateFlow(false)
+    private var selection: Job? = null
+    var automatic by mutableStateOf(true)
+        private set
+    var transportStatus by mutableStateOf<String?>(null)
+        private set
+    private val idlePhases = setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)
+    private val recoveryPeer get() = connection.expectedIncomingPeer
+
+    init {
+        viewModelScope.launch { identityRepository.observe().collect { localIdentity = it.getOrNull() } }
+        viewModelScope.launch {
+            connection.state.collect { current ->
+                val peer = current.peer?.deviceId
+                val kind = current.transport
+                when {
+                    current.messagingSession != null && peer != null && kind != null -> {
+                        val observed = pendingEndpoint?.takeIf { it.kind == kind } ?: if (kind == TransportKind.WIFI_DIRECT) {
+                            wifi.connectedDiscoveryId()?.let { TransportEndpoint(kind, it) }
+                        } else null
+                        val hint = if (kind == TransportKind.BLE) observed?.discoveryId else wifi.connectedDiscoveryHint()
+                        observed?.let { policy.remember(it, peer, hint) }
+                        if (BuildConfig.DEBUG) Log.d("NodalRecovery", "approved $kind; current recovery hint present=${hint != null}")
+                        val wasRequester = pendingEndpoint?.kind == kind
+                        pendingEndpoint = null
+                        connection.expectedIncomingPeer = null
+                        lastApproved = ApprovedLink(peer, kind, wasRequester)
+                        transportStatus = null
+                    }
+                    current.phase == ConnectionPhase.FAILED -> {
+                        pendingEndpoint?.let(policy::forget)
+                        pendingEndpoint = null
+                        val previous = lastApproved
+                        lastApproved = null
+                        if (foreground && automatic && previous != null && recoveryPeer == null && selection?.isActive != true) {
+                            recover(previous.peer, previous.kind, initiate = previous.requester)
+                        } else if (recoveryPeer != null && selection?.isActive != true) {
+                            transportStatus = current.error ?: "Recovery failed. Choose a nearby endpoint to retry."
+                        } else transportStatus = current.error
+                    }
+                    current.phase == ConnectionPhase.REJECTED -> {
+                        pendingEndpoint = null
+                        lastApproved = null
+                        transportStatus = "The peer declined. Messages remain queued."
+                    }
+                    current.phase == ConnectionPhase.DISCONNECTING || current.phase == ConnectionPhase.DISCONNECTED -> {
+                        lastApproved = null
+                        if (current.phase == ConnectionPhase.DISCONNECTED) pendingEndpoint = null
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleAutomatic() {
+        automatic = !automatic
+        if (!automatic) cancelSelection()
+    }
+
+    private fun candidates(): List<TransportCandidate> {
+        val bleReady = state.value.active && radio.blockingIssue() == null
+        val wifiReady = wifiState.value.active && !wifiState.value.connected && wifi.unavailable() == null
+        return state.value.peers.map {
+            TransportCandidate(TransportEndpoint(TransportKind.BLE, it.token), bleReady, recoveryHint = it.token)
+        } + wifiState.value.peers.map {
+            TransportCandidate(TransportEndpoint(TransportKind.WIFI_DIRECT, it.id), wifiReady, recoveryHint = it.recoveryHint)
+        }
+    }
+
+    fun discoverAlternatives(excluding: TransportKind? = null, bleRecovery: Boolean = false) {
+        if (!foreground) return
+        refresh()
+        if (excluding != TransportKind.BLE && radio.blockingIssue() == null) {
+            if (bleRecovery && state.value.active) session.stop()
+            if (state.value.canStart) {
+                ownDiscoveryHint()
+                if (bleRecovery) session.start(BLE_RECOVERY_MS) else session.start()
+            }
+        }
+        if (excluding != TransportKind.WIFI_DIRECT && !connection.usingWifiDirect && wifi.unavailable() == null) {
+            wifi.start(viewModelScope, connection.wifiListener, ownDiscoveryHint())
+        }
+    }
+
+    fun autoConnect(peer: UUID) {
+        if (!automatic || !foreground || connection.state.value.phase !in idlePhases) return
+        recover(peer, null)
+    }
+
+    private fun recover(peer: UUID, previous: TransportKind?, initiate: Boolean = true) {
+        selection?.cancel()
+        connection.expectedIncomingPeer = peer
+        transportStatus = if (previous == null) "Selecting a transport…" else "Recovering after ${previous.label} loss…"
+        selection = viewModelScope.launch {
+            refresh()
+            if (BuildConfig.DEBUG) Log.d("NodalRecovery", "recovery discovery after $previous; requester=$initiate")
+            val endpoint = withTimeoutOrNull(BLE_RECOVERY_MS) {
+                if (!bleAvailable.value) {
+                    transportStatus = "Bluetooth unavailable. Turn it on to retry. Messages remain queued."
+                    bleAvailable.first { it }
+                }
+                discoverAlternatives(excluding = TransportKind.WIFI_DIRECT, bleRecovery = true)
+                if (!initiate) {
+                    transportStatus = "Waiting for the previous peer over Bluetooth. Approval is required."
+                    return@withTimeoutOrNull null
+                }
+                state.first { policy.choose(peer, candidates()) != null }
+                policy.choose(peer, candidates())
+            }
+            if (!initiate) return@launch
+            if (endpoint != null && foreground && connection.state.value.phase in idlePhases) {
+                if (BuildConfig.DEBUG) Log.d("NodalRecovery", "selected ${endpoint.kind}; approval required")
+                begin(endpoint, peer)
+            } else if (connection.state.value.phase in idlePhases && recoveryPeer == peer) {
+                if (BuildConfig.DEBUG) Log.d("NodalRecovery", "no matching eligible alternate; queue retained")
+                transportStatus = "No known Bluetooth endpoint. Discover again and request approval. Messages remain queued."
+            }
+        }
+    }
+
+
+    fun requestEndpoint(endpoint: TransportEndpoint) {
+        if (!foreground || connection.state.value.finishing) return
+        if (candidates().none { it.endpoint == endpoint && it.eligible }) {
+            transportStatus = "Endpoint no longer available. Discover again."
+            return
+        }
+        val snapshot = connection.state.value
+        selection?.cancel()
+        if (snapshot.messagingSession != null) {
+            val peer = snapshot.peer?.deviceId ?: return
+            if (snapshot.transport == endpoint.kind) return
+            connection.expectedIncomingPeer = peer
+            transportStatus = "Switching to ${endpoint.kind.label}…"
+            connection.disconnect()
+            selection = viewModelScope.launch {
+                val released = withTimeoutOrNull(7_000) {
+                    connection.state.first { it.phase in idlePhases && !it.finishing }
+                }
+                if (released != null && foreground) begin(endpoint, peer)
+                else transportStatus = "Could not release the previous transport. Messages remain queued."
+            }
+        } else if (snapshot.phase in idlePhases) begin(endpoint, recoveryPeer)
+    }
+
+    private fun begin(endpoint: TransportEndpoint, peer: UUID?) {
+        if (candidates().none { it.endpoint == endpoint && it.eligible }) {
+            transportStatus = "Endpoint expired. Discover again."
+            return
+        }
+        pendingEndpoint = endpoint
+        transportStatus = "Connecting over ${endpoint.kind.label} · Approval required"
+        when (endpoint.kind) {
+            TransportKind.BLE -> connection.requestConnection(endpoint.discoveryId, peer)
+            TransportKind.WIFI_DIRECT -> connection.requestWifi(peer) {
+                if (!wifi.request(endpoint.discoveryId)) {
+                    pendingEndpoint = null
+                    transportStatus = "Wi-Fi Direct request unavailable. Discover again."
+                }
+            }
+        }
+    }
+
+    fun cancelSelection() {
+        selection?.cancel()
+        selection = null
+        connection.expectedIncomingPeer = null
+        transportStatus = null
+    }
 
     fun resume(refreshPermissions: () -> Unit) {
+        foreground = true
         try {
             if (watcher == null) watcher = radio.watchAvailability {
                 refresh()
                 refreshPermissions()
             }
+            if (wifiWatcher == null) wifiWatcher = wifi.watchAvailability(::refresh)
             refresh()
         } catch (error: DiscoveryException) {
             issue = error.issue
@@ -116,37 +307,50 @@ internal class NearbyDevicesViewModel @Inject constructor(
         wifiIssue = wifi.unavailable()
         wifi.refresh()
         issue = radio.blockingIssue()
+        bleAvailable.value = issue == null
         session.availabilityChanged(issue)
-        if (!connection.usingWifiDirect) issue?.let { connection.unavailable("Bluetooth is unavailable") }
+        if (connection.state.value.transport == TransportKind.BLE) issue?.let { connection.unavailable("Bluetooth is unavailable") }
     }
 
     fun start() {
         if (watcher == null || wifiState.value.active) return
         refresh()
+        ownDiscoveryHint()
         session.start()
     }
 
     fun stop() = session.stop()
 
     fun startWifi() {
+        refresh()
         if (connection.state.value.finishing ||
-            connection.state.value.phase !in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)) return
-        session.stop()
-        wifi.start(viewModelScope, connection.wifiListener)
+            connection.state.value.phase !in idlePhases && connection.state.value.transport != TransportKind.BLE) return
+        wifi.start(viewModelScope, connection.wifiListener, ownDiscoveryHint())
     }
-    fun requestWifi(peer: Long) = wifi.request(peer)
+    fun requestWifi(peer: Long) = requestEndpoint(TransportEndpoint(TransportKind.WIFI_DIRECT, peer))
     fun stopWifi() = wifi.stop()
 
     fun pause() {
+        foreground = false
+        if (!connection.usingWifiDirect) lastApproved = null
+        if (connection.state.value.phase in idlePhases) cancelSelection()
         session.stop()
         if (!connection.usingWifiDirect) connection.unavailable("Connection ended because the app left the foreground")
         watcher?.close()
         watcher = null
+        wifiWatcher?.close()
+        wifiWatcher = null
     }
 
     fun leave() {
+        foreground = false
+        cancelSelection()
         wifi.stop("Wi-Fi Direct ended when Nodal left the foreground")
         pause()
+        if (discoveryLease != null) {
+            discoveryLease = null
+            tokens.sessionEnded()
+        }
     }
 
     override fun onCleared() = leave()
@@ -237,13 +441,22 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (viewModel.automatic) "Transport mode: Automatic" else "Transport mode: Manual")
+                    viewModel.transportStatus?.let { Text(it) }
+                    Row {
+                        TextButton(onClick = viewModel::toggleAutomatic) { Text(if (viewModel.automatic) "Use manual mode" else "Use automatic mode") }
+                        TextButton(onClick = {
+                            viewModel.discoverAlternatives(excluding = TransportKind.WIFI_DIRECT)
+                        }) { Text("Discover Bluetooth") }
+                    }
+                    if (idle && viewModel.transportStatus != null) TextButton(onClick = viewModel::cancelSelection) { Text("Clear transport selection") }
                     Text(issue?.description() ?: "Bluetooth available")
                     Text(when (state.phase) {
                         DiscoveryPhase.IDLE -> "Discovery is idle"
                         DiscoveryPhase.STARTING -> "Starting discovery"
                         DiscoveryPhase.DISCOVERING -> "Discovery in progress"
                         DiscoveryPhase.STOPPED -> "Discovery stopped"
-                        DiscoveryPhase.EXPIRED -> "Discovery session ended after 30 seconds"
+                        DiscoveryPhase.EXPIRED -> "Discovery session ended"
                         DiscoveryPhase.FAILED -> state.issue?.takeIf { it != issue }?.description()
                             ?: "Discovery could not continue"
                     })
@@ -295,7 +508,7 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                     when (connection.phase) {
                         ConnectionPhase.CONNECTING -> {
                             Text("Connecting to nearby device…")
-                            if (wifi.active) TextButton(onClick = viewModel.connection::cancel) { Text("Cancel connection") }
+                            TextButton(onClick = viewModel.connection::cancel) { Text("Cancel connection") }
                         }
                         ConnectionPhase.PREPARING -> Text("Preparing control channel…")
                         ConnectionPhase.OUTGOING_PENDING -> { Text("Connection request pending"); Button(onClick = viewModel.connection::cancel) { Text("Cancel request") } }
@@ -330,7 +543,7 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                                 Uri.fromParts("package", context.packageName, null)))
                         }) { Text("Open app settings") }
                     } else if (!wifi.active) {
-                        Button(onClick = viewModel::startWifi, enabled = idle && viewModel.wifiIssue == null) {
+                        Button(onClick = viewModel::startWifi, enabled = (idle || connection.messagingSession != null && connection.transport == TransportKind.BLE) && viewModel.wifiIssue == null) {
                             Text("Discover over Wi-Fi Direct")
                         }
                     } else if (idle) {
@@ -341,7 +554,10 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
             items(wifi.peers, key = { "wifi-${it.id}" }) { peer ->
                 Column {
                     Text(peer.label)
-                    Button(onClick = { viewModel.requestWifi(peer.id) }, enabled = idle) { Text("Request Wi-Fi Direct connection") }
+                    val switching = connection.messagingSession != null && connection.transport != TransportKind.WIFI_DIRECT
+                    Button(onClick = { viewModel.requestWifi(peer.id) }, enabled = idle || switching) {
+                        Text(if (switching) "Switch to this Wi-Fi Direct endpoint" else "Request Wi-Fi Direct connection")
+                    }
                 }
             }
             if (connection.phase == ConnectionPhase.APPROVED && connection.messagingSession == null) item {
@@ -349,7 +565,12 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
             }
             if (conversations.isNotEmpty()) item { Text("Conversations", style = MaterialTheme.typography.titleMedium) }
             items(conversations, key = { it.peer }) { conversation ->
-                TextButton(onClick = { selected = conversation.peer }) { Text("Chat with " + conversation.name) }
+                Row {
+                    TextButton(onClick = { selected = conversation.peer }) { Text("Chat with " + conversation.name) }
+                    if (viewModel.automatic && idle) TextButton(onClick = {
+                        viewModel.autoConnect(UUID.fromString(conversation.peer))
+                    }) { Text("Auto connect") }
+                }
             }
             items(state.peers, key = { it.token }) { peer ->
                 val label = remember(peer.token) { peer.token.toULong().toString(16).padStart(16, '0') }
@@ -358,8 +579,11 @@ internal fun NearbyDevicesRoute(onBack: () -> Unit, viewModel: NearbyDevicesView
                     val signal = peer.rssi?.let { " · $it dBm" }.orEmpty()
                     Text("${peer.transport}$signal · Seen within 15 seconds")
                     Text("Temporary peer ID · Unverified")
-                    if (!connection.finishing && connection.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)) {
-                        Button(onClick = { viewModel.connection.requestConnection(peer.token) }) { Text("Request connection") }
+                    val switching = connection.messagingSession != null && connection.transport != TransportKind.BLE
+                    if (idle || switching) {
+                        Button(onClick = { viewModel.requestEndpoint(TransportEndpoint(TransportKind.BLE, peer.token)) }) {
+                            Text(if (switching) "Switch to this Bluetooth endpoint" else "Request connection")
+                        }
                     }
                 }
             }

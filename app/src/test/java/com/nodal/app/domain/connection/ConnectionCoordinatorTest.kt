@@ -6,6 +6,8 @@ import java.util.UUID
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -96,6 +98,43 @@ class ConnectionCoordinatorTest {
         coordinator.disconnect()
         inject(ConnectionControlProtocol.Type.TEXT_MESSAGE, payload.encode())
         assertEquals(1, accepted)
+    }
+
+    @Test fun oldTransportIsReleasedBeforeTerminalStateAllowsReplacement() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        var phaseDuringRelease: ConnectionPhase? = null
+        val old = object : ConnectionTransport {
+            override fun send(frame: ByteArray) = true
+            override fun close() {
+                assertFalse(coordinator.owns(this))
+                phaseDuringRelease = coordinator.state.value.phase
+            }
+        }
+        coordinator.connecting(old, transportKind = TransportKind.WIFI_DIRECT)
+        coordinator.failed("old link lost")
+        assertEquals(ConnectionPhase.CONNECTING, phaseDuringRelease)
+        assertEquals(ConnectionPhase.FAILED, coordinator.state.value.phase)
+    }
+
+    @Test fun replacementRequiresFreshApprovalAndCannotTakeTheWrongPeerQueue() = runTest {
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        val expected = UUID.randomUUID()
+        val replacement = Link()
+        coordinator.connecting(replacement, expected, TransportKind.WIFI_DIRECT)
+        coordinator.connected(replacement)
+        coordinator.requestConnection()
+        val request = ConnectionControlProtocol.decode(replacement.sent.single())!!
+        val text = com.nodal.app.domain.messaging.MessageEnvelope(UUID.randomUUID(), identity.deviceId, expected, 1, "sample")
+        assertFalse(coordinator.transmitMessage(request.sessionId, text) {})
+        fun frame(type: ConnectionControlProtocol.Type, payload: ByteArray) =
+            ConnectionControlProtocol.encode(request.copy(type = type, payload = payload))
+        coordinator.received(frame(ConnectionControlProtocol.Type.ACCEPT, byteArrayOf()))
+        coordinator.received(frame(ConnectionControlProtocol.Type.IDENTITY, "${UUID.randomUUID()}|Peer".encodeToByteArray()))
+        coordinator.received(frame(ConnectionControlProtocol.Type.COMPLETE, byteArrayOf(1)))
+        assertEquals(ConnectionPhase.FAILED, coordinator.state.value.phase)
+        assertTrue(replacement.closed)
+        assertNull(coordinator.state.value.messagingSession)
+        assertFalse(coordinator.transmitMessage(request.sessionId, text) {})
     }
 
     @Test fun incomingRequestRequiresExplicitAcceptance() = runTest {

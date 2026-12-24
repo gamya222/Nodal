@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 5 — Explicit Wi-Fi Direct and TCP transport complete. The developer confirmed successful physical acceptance.
+Phase 6 — BLE-first communication and bounded BLE recovery implemented. Wi-Fi Direct stays available for explicit use.
 
 Room persists history and queued messages. On two phones, bidirectional BLE delivery worked offline, and a queued message survived relaunch and delivered after fresh approval. Both phones kept the header, Send button and latest message visible when opening and closing the keyboard.
 

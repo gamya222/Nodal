@@ -135,3 +135,33 @@ The delayed-owner loopback regression reproduced a startup race when six immedia
 The developer confirmed the two-phone reconnect retest on the final APK and the Wi-Fi-loss check during an in-flight send. This completes the Phase 5 physical stabilization acceptance.
 
 After testing, Nodal exited the Nearby Devices screen and both phones reported no formed Wi-Fi Direct group and discovery stopped. The original radio settings were restored and verified on both devices. The Oppo had Wi-Fi on, mobile data off, and Bluetooth off. The Samsung had Wi-Fi, mobile data, and Bluetooth on.
+
+## Phase 6 adaptive transport
+
+The targeted JVM suites exercise endpoint eligibility, approved-peer hints, preservation of a healthy link, cooldown, definitive loss, measured latency, and replacement identity mismatch. The connection, TCP framing and Wi-Fi Direct group tests remain part of the affected validation. On-device Room delivery tests exercise interruption, peer isolation, duplicate receipt, and acknowledgement recovery.
+
+For physical handover, keep both phones in Nearby Devices and discover the alternate transport. With a message queued, select the alternate endpoint and accept the new request on the other phone. Confirm that delivery resumes only after the matching UUID is approved. For automatic recovery, first approve the alternate endpoint in the same foreground run, then lose the active link while the alternate hint remains visible. If there is no valid hint, the app must ask the user to select an endpoint. Verify that disconnect or leaving the screen releases the owned resources and restore the original radio settings.
+
+### Phase 6 validation results
+
+All 28 affected JVM tests passed on the final build, including the release-order and wrong-peer regressions. Incremental debug assembly and lint passed. Four on-device Room delivery tests passed before the teardown-only correction.
+
+On the Oppo and Samsung, BLE delivered with Wi-Fi and mobile data off. Wi-Fi Direct delivered with Bluetooth and mobile data off. Enabling Bluetooth while the Wi-Fi Direct session was healthy left the connection on Wi-Fi Direct. On the final build, an explicit Wi-Fi Direct to BLE handover released the old connection, presented a new approval request, and delivered a test message over BLE after acceptance.
+
+After Bluetooth loss, automatic mode found no known eligible replacement and prompted for endpoint selection. A completed automatic fallback in either direction remains unverified on the phones. Intermittent one-sided Wi-Fi Direct discovery was again observed. No different physical peer or in-flight loss during a Phase 6 handover was exercised. Automated tests cover wrong-peer rejection, interrupted delivery, stale completion, and duplicate prevention.
+
+### Automatic fallback stabilization
+
+Before the correction, both radio losses entered recovery. Wi-Fi loss showed a live BLE endpoint without an approved mapping. Bluetooth loss started Wi-Fi Direct discovery without a known alternate. A foreground discovery lease now keeps the temporary hint consistent across radios. The policy nominates an alternate from a hint learned at approval, and the replacement still requires fresh approval and a matching persistent UUID.
+
+BLE to Wi-Fi Direct completed on the first corrected APK. The requester selected Wi-Fi Direct automatically, the recipient accepted, and the queued sample was delivered once. On the same build, the reverse attempt exposed a second issue. The Samsung started BLE advertising roughly 28 seconds after the Oppo began recovery. The earlier 20-second selection window ended before that advertisement. The bounded 45-second BLE recovery window now covers that observed delay. Ordinary discovery still uses 30 seconds.
+
+On the final APK, BLE loss automatically selected Wi-Fi Direct, but Android rejected the P2P connect request before forming a group. Two attempts to establish an initial Wi-Fi Direct session for the reverse retest were blocked by one-sided service discovery. Final two-device acceptance remains pending in both directions. The failure UI kept the outgoing message queued.
+
+The final targeted run passed 28 JVM tests. Incremental debug assembly and lint passed with zero lint errors and eight warnings. Both phones' original radio settings were restored. Neither retained a Wi-Fi Direct group or active discovery.
+
+### Revised BLE-first policy
+
+This revision supersedes the automatic Wi-Fi Direct scenarios above. BLE remains selected while healthy. After link loss, automatic recovery only considers current BLE endpoints associated with the intended peer and still requires approval. If Bluetooth stays unavailable or a known endpoint cannot be found in the bounded window, messages remain queued and the user can retry. Wi-Fi Direct remains available through explicit user selection. The permanent compatibility and validation policy is recorded in AGENTS.md.
+
+The revision passed 20 targeted JVM tests across TransportPolicyTest, ConnectionCoordinatorTest, and BleConnectionFacadeTest. Incremental debug assembly and lint passed with zero errors and eight warnings. Existing Room delivery and physical handover results were retained as historical evidence. No new physical checks were performed for the revised policy. The previously observed intermittent one-sided Wi-Fi Direct discovery remains unresolved.

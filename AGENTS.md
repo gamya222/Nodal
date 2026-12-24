@@ -13,3 +13,12 @@
 - Run relevant builds and tests after significant changes and report exact outcomes.
 - Update documentation and `PROGRESS.md` after each approved phase, then stop for approval before the next phase.
 
+## Android compatibility and validation efficiency
+
+- Design for the broadest practical range of compatible Android devices. Treat connected phones as representative test devices and preserve working functionality.
+- Prefer standard Android APIs, capability detection, robust state handling, and graceful fallback. Avoid device-specific hacks, hardcoded identities or addresses, and timing workarounds designed to pass on particular phones.
+- Distinguish app defects from Android, hardware, permission, and manufacturer limitations. Fix demonstrated generalizable defects and document unresolved limitations without endless retries.
+- Reuse successful validation. Run targeted tests for changes and plausible regressions. Expand testing when shared components, dependencies, or architecture justify it.
+- Use physical devices for focused checks. Avoid repeated clean builds, full suites, installations, radio cycling, and prolonged trials without new evidence. Prioritize useful implementation progress and credit efficiency.
+- Report verified outcomes and limitations honestly. Never fake transport success or describe simulated communication as physical verification.
+
