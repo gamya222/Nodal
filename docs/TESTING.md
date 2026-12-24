@@ -125,3 +125,13 @@ The developer confirmed successful Phase 5 physical acceptance. The handover rec
 ### Two-device regression procedure
 
 Install the same debug APK on two authorized phones, preserving app data. Leave Wi-Fi enabled and disconnect from infrastructure Wi-Fi and mobile data. Start Wi-Fi Direct discovery on both phones. Let A request B, respond to any Android invitation, then accept the Nodal request on B. Verify the transport label and send text both ways. Confirm Delivered follows receiver persistence. Test Reject, Cancel, simultaneous requests, disconnect, group release, and a fresh connection. Disable Wi-Fi during a send, reconnect to the same approved peer, and verify the queued message arrives once. Check that a different approved peer cannot receive the queue and that BLE still works after Wi-Fi Direct ends. Restore the original device settings.
+
+### Two-device stabilization results
+
+On the Oppo CPH2363 and Samsung SM-M115F, the diagnostic build passed Nodal request rejection, requester cancellation, and repeated Wi-Fi Direct reconnections without cycling Wi-Fi. Both devices reached TCP readiness before app approval. In a radio-cut test, the sender kept the sample queued and it arrived exactly once after reconnection. The diagnostic trace did not establish that TCP had begun writing before the radio cut.
+
+The delayed-owner loopback regression reproduced a startup race when six immediate connection refusals exhausted the retry count before the listener bound. The TCP client now retries with backoff within a 10-second elapsed-time deadline. The final run passed six TCP tests and two Wi-Fi Direct group tests, with zero failures or skips. Incremental debug APK assembly and lint passed with zero lint errors and eight warnings. The cause of intermittent one-sided DNS-SD discovery was not established.
+
+The developer confirmed the two-phone reconnect retest on the final APK and the Wi-Fi-loss check during an in-flight send. This completes the Phase 5 physical stabilization acceptance.
+
+After testing, Nodal exited the Nearby Devices screen and both phones reported no formed Wi-Fi Direct group and discovery stopped. The original radio settings were restored and verified on both devices. The Oppo had Wi-Fi on, mobile data off, and Bluetooth off. The Samsung had Wi-Fi, mobile data, and Bluetooth on.

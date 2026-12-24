@@ -10,6 +10,8 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -46,6 +48,33 @@ class TcpControlFramesTest {
             }
         }
     }
+    @Test fun clientWaitsForDelayedGroupOwnerAfterImmediateConnectionRefusals() = runBlocking {
+        val address = InetAddress.getLoopbackAddress()
+        val port = ServerSocket(0, 1, address).use { it.localPort }
+        val events = Channel<String>(4)
+        val refused = CompletableDeferred<Unit>()
+        val owner = TcpControlLink(this, false, { events.trySend("owner ready") },
+            {}, { events.trySend("owner failed") }, port)
+        val client = TcpControlLink(this, true, { events.trySend("client ready") },
+            {}, { events.trySend("client failed") }, port, trace = {
+                if (it.startsWith("TCP client attempt failed")) refused.complete(Unit)
+            })
+        try {
+            withTimeout(8_000) {
+                client.start(false, address, address)
+                refused.await()
+                // Model an owner whose group callback comes after six immediate refusals.
+                delay(1_800)
+                owner.start(true, address)
+                assertEquals(setOf("owner ready", "client ready"), setOf(events.receive(), events.receive()))
+            }
+        } finally {
+            client.close()
+            owner.close()
+            events.close()
+        }
+    }
+
     @Test fun readsAdjacentFramesAcrossPartialReads() {
         val first = ByteArray(28) { 1 }
         val second = ByteArray(540) { it.toByte() }

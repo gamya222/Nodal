@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
+import kotlin.time.TimeSource
 
 internal object TcpControlFrames {
     fun read(input: DataInputStream): ByteArray {
@@ -53,7 +54,13 @@ internal class TcpControlLink(
     receive: (ByteArray) -> Unit,
     failure: () -> Unit,
     port: Int = 47280,
+    private val trace: (String) -> Unit = {},
 ) : ConnectionTransport {
+    private companion object {
+        const val CLIENT_STARTUP_MS = 10_000L
+        const val CONNECT_ATTEMPT_MS = 1_250L
+    }
+
     private val scope = scope
     private val requesting = requesting
     private val ready = ready
@@ -141,23 +148,30 @@ internal class TcpControlLink(
     }
 
     private suspend fun connect(address: InetAddress, localAddress: InetAddress?): Socket {
-        // A bounded retry window allows the group owner's callback to arrive later.
-        repeat(6) { attempt ->
+        // A refused socket can return immediately; bound startup by elapsed time.
+        val started = TimeSource.Monotonic.markNow()
+        var backoff = 250L
+        while (true) {
+            val remaining = CLIENT_STARTUP_MS - started.elapsedNow().inWholeMilliseconds
+            if (remaining <= 0) throw IOException("TCP startup deadline expired")
             val candidate = synchronized(lock) {
                 if (closed) throw IOException("Session closed")
                 Socket().also { socket = it }
             }
             try {
                 if (localAddress != null) candidate.bind(InetSocketAddress(localAddress, 0))
-                candidate.connect(InetSocketAddress(address, port), 1_250)
+                candidate.connect(InetSocketAddress(address, port), minOf(remaining, CONNECT_ATTEMPT_MS).toInt())
                 return candidate
             } catch (error: IOException) {
+                trace("TCP client attempt failed: ${error.javaClass.simpleName}")
                 candidate.close()
-                if (attempt == 5 || closed) throw error
-                delay(250)
+                if (closed) throw error
+                val available = CLIENT_STARTUP_MS - started.elapsedNow().inWholeMilliseconds
+                if (available <= 0) throw error
+                delay(minOf(backoff, available))
+                backoff = minOf(backoff * 2, 1_000L)
             }
         }
-        throw IOException("Connection timed out")
     }
 
     override fun send(frame: ByteArray) = sendTerminal(frame) {}
