@@ -12,7 +12,8 @@ internal object ConnectionControlProtocol {
     const val MAX_FRAME_BYTES = HEADER_BYTES + MAX_PAYLOAD_BYTES
 
     enum class Type(val wire: Int) {
-        REQUEST(1), ACCEPT(2), REJECT(3), IDENTITY(4), COMPLETE(5), CANCEL(6), DISCONNECT(7), TEXT_MESSAGE(8), DELIVERY_ACK(9);
+        REQUEST(1), ACCEPT(2), REJECT(3), IDENTITY(4), COMPLETE(5), CANCEL(6), DISCONNECT(7), TEXT_MESSAGE(8), DELIVERY_ACK(9),
+        TLS(10), TRUST_READY(11);
         companion object { fun fromWire(value: Int) = entries.firstOrNull { it.wire == value } }
     }
 

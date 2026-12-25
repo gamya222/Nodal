@@ -53,6 +53,7 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
     }
     interface Listener {
         fun reserve(link: ConnectionTransport): Boolean
+        fun reserve(link: ConnectionTransport, outgoing: Boolean): Boolean = reserve(link)
         fun ready(link: ConnectionTransport, outgoing: Boolean)
         fun frame(link: ConnectionTransport, frame: ByteArray)
         fun ended(link: ConnectionTransport, reason: String)
@@ -284,7 +285,7 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
 
     private fun reserve(run: Run, outgoing: Boolean): Boolean {
         val link = Link(run, outgoing)
-        if (!run.listener.reserve(link)) {
+        if (!run.listener.reserve(link, outgoing)) {
             stop("Another Nodal connection is active")
             return false
         }

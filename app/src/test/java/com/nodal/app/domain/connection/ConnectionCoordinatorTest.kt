@@ -4,6 +4,9 @@ import com.nodal.app.domain.model.DeviceIdentity
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +22,46 @@ class ConnectionCoordinatorTest {
         override fun close() { closed = true }
     }
     private val identity = DeviceIdentity(UUID.randomUUID(), "Nodal", Instant.EPOCH)
+
+    @Test fun cancelledIncomingApprovalCannotCompleteWhileTrustWriteIsSuspended() = runTest {
+        val peer = UUID.randomUUID()
+        val session = UUID.randomUUID()
+        val releaseWrite = CompletableDeferred<Unit>()
+        var started = false
+        var saved = false
+        val store = object : PeerTrustStore {
+            override fun observe(peer: UUID) = flowOf<PeerTrust?>(null)
+            override suspend fun read(peer: UUID): PeerTrust? = null
+            override suspend fun revoke(peer: UUID) = Unit
+            override suspend fun approve(peer: UUID, fingerprint: String, name: String, previous: PeerTrust?): Boolean {
+                started = true
+                releaseWrite.await()
+                saved = true
+                return true
+            }
+        }
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        val link = Link()
+        coordinator.connecting(link, transportKind = TransportKind.BLE, secure = true)
+        coordinator.connected(link, verified = SessionTrust(peer, "pin", null, store))
+        fun incoming(type: ConnectionControlProtocol.Type, payload: ByteArray = byteArrayOf()) {
+            coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(type, session, 1, payload)))
+        }
+        incoming(ConnectionControlProtocol.Type.REQUEST, "Peer".encodeToByteArray())
+        coordinator.accept()
+        incoming(ConnectionControlProtocol.Type.IDENTITY, "$peer|Peer".encodeToByteArray())
+        incoming(ConnectionControlProtocol.Type.COMPLETE, byteArrayOf(2))
+        runCurrent()
+        assertTrue(started)
+        incoming(ConnectionControlProtocol.Type.TRUST_READY)
+        incoming(ConnectionControlProtocol.Type.CANCEL)
+        releaseWrite.complete(Unit)
+        runCurrent()
+        assertEquals(ConnectionPhase.DISCONNECTED, coordinator.state.value.phase)
+        assertNull(coordinator.state.value.messagingSession)
+        assertFalse(saved)
+        assertFalse(link.sent.any { ConnectionControlProtocol.decode(it)?.type == ConnectionControlProtocol.Type.TRUST_READY })
+    }
 
     @Test fun outgoingRequestWaitsForAcceptanceAndCancellationCleansUp() = runTest {
         val coordinator = ConnectionCoordinator(backgroundScope) { identity }

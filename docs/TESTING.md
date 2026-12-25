@@ -165,3 +165,19 @@ The final targeted run passed 28 JVM tests. Incremental debug assembly and lint 
 This revision supersedes the automatic Wi-Fi Direct scenarios above. BLE remains selected while healthy. After link loss, automatic recovery only considers current BLE endpoints associated with the intended peer and still requires approval. If Bluetooth stays unavailable or a known endpoint cannot be found in the bounded window, messages remain queued and the user can retry. Wi-Fi Direct remains available through explicit user selection. The permanent compatibility and validation policy is recorded in AGENTS.md.
 
 The revision passed 20 targeted JVM tests across TransportPolicyTest, ConnectionCoordinatorTest, and BleConnectionFacadeTest. Incremental debug assembly and lint passed with zero errors and eight warnings. Existing Room delivery and physical handover results were retained as historical evidence. No new physical checks were performed for the revised policy. The previously observed intermittent one-sided Wi-Fi Direct discovery remains unresolved.
+
+## Phase 7 secure sessions and trust
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests '*.TlsControlLinkTest' --tests '*.DataStorePeerTrustTest' --tests '*.IdentityDataStoreRepositoryTest' --tests '*.ConnectionCoordinatorTest' --tests '*.BleConnectionFacadeTest' :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+```
+
+Final JVM result was 28 passed, zero failed, and one pre-existing Windows identity recreation diagnostic skipped. The TLS tests use real JSSE handshakes and generated EC certificates over fake transport ports. They cover approval and rejection, duplicate names, fingerprint pinning, trusted reconnection, rejection of a copied UUID with a different key, ciphertext corruption and replay, rejection of a stale message session, same-ID acknowledgements, and reapproval after revocation. The multi-session test uses the production trust store with in-memory Preferences to avoid the known Windows atomic rename failure. Separate tests verified real trust-store reopen and rejection of stale approval after revocation.
+
+Debug assembly, Android test APK assembly, and lint passed. Lint reported zero errors and 10 warnings, including the enabled custom trust-manager warning for the self-signed TOFU certificate path.
+
+The Android Keystore mutual-TLS and Room history preservation instrumentation regressions compiled. No device was connected, so the on-device regressions and two-phone BLE and Wi-Fi Direct acceptance remain pending. The existing Room schema required no migration.
+
+### Final non-physical audit
+
+A new coordinator regression reproduced an incoming cancellation race while a trust write was suspended. After the fix, the 10 coordinator tests and 3 TLS tests passed with zero failures or skips. The regression checks that cancellation stops the pending write and prevents a late trust confirmation from opening messaging. Incremental debug assembly and lint passed with zero errors and 10 warnings. The custom trust-manager warning remains enabled. Prior trust-store, identity, facade and instrumentation-build results were reused. No physical tests were performed in this audit.

@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodal.app.presentation.identity.IdentityViewModel
+import com.nodal.app.domain.model.shortNodalId
 
 @Composable
 fun IdentityRoute(onConnectivity: () -> Unit, onNearby: () -> Unit, viewModel: IdentityViewModel = hiltViewModel()) {
@@ -21,12 +22,13 @@ fun IdentityRoute(onConnectivity: () -> Unit, onNearby: () -> Unit, viewModel: I
         state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         identity == null -> ProfileForm("Welcome to Nodal", "Choose a local display name. Nodal works without internet.",
             "Continue", "", state.saving, state.error, viewModel::save)
-        else -> Home(identity.username, state.saving, state.error, state.saveVersion, viewModel::save, onConnectivity, onNearby)
+        else -> Home(identity.username, identity.deviceId.toString().shortNodalId(),
+            state.saving, state.error, state.saveVersion, viewModel::save, onConnectivity, onNearby)
     }
 }
 
 @Composable
-private fun Home(name: String, saving: Boolean, error: String?, saveVersion: Long, save: (String) -> Unit, onConnectivity: () -> Unit, onNearby: () -> Unit) {
+private fun Home(name: String, shortId: String, saving: Boolean, error: String?, saveVersion: Long, save: (String) -> Unit, onConnectivity: () -> Unit, onNearby: () -> Unit) {
     var editing by rememberSaveable { mutableStateOf(false) }
     var editVersion by rememberSaveable { mutableLongStateOf(saveVersion) }
     LaunchedEffect(saveVersion) { if (editing && saveVersion > editVersion) editing = false }
@@ -39,10 +41,10 @@ private fun Home(name: String, saving: Boolean, error: String?, saveVersion: Lon
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("Nodal", style = MaterialTheme.typography.displaySmall)
             Text(name, style = MaterialTheme.typography.headlineSmall)
+            Text("Nodal ID: $shortId")
             Button(onClick = { editVersion = saveVersion; editing = true }) { Text("Edit profile") }
             Button(onClick = onConnectivity) { Text("Connectivity settings") }
             Button(onClick = onNearby) { Text("Nearby Devices") }
-            Text("No conversations yet — communication is not implemented.")
         }
     }
 }

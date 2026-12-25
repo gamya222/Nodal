@@ -2,6 +2,8 @@ package com.nodal.app.data.messaging
 
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
+import com.nodal.app.data.local.AndroidPreferencesDataStoreTestHarness
+import com.nodal.app.data.local.DataStorePeerTrust
 import com.nodal.app.domain.connection.*
 import com.nodal.app.domain.messaging.*
 import kotlinx.coroutines.*
@@ -15,6 +17,42 @@ class MessageDeliveryTest {
     private val local = UUID.randomUUID()
     private val remote = UUID.randomUUID()
     private val chat = Conversation(local.toString(), remote.toString(), "Sample")
+
+    @Test fun phaseFourHistoryAndQueueSurviveTrustInitializationAndRevocation() = runBlocking {
+        val database = "phase7-upgrade-test-${UUID.randomUUID()}.db"
+        val file = AndroidPreferencesDataStoreTestHarness()
+        val handle = file.open("upgrade-trust")
+        val trust = DataStorePeerTrust(handle.store)
+        suspend fun <T> withDatabase(action: suspend (MessageDatabase) -> T): T {
+            val db = Room.databaseBuilder(context, MessageDatabase::class.java, database).build()
+            try { return action(db) } finally { db.close() }
+        }
+        val packet = MessageEnvelope(UUID.randomUUID(), remote, local, 7, "Existing history")
+        try {
+            withTimeout(10_000) {
+                val original = withDatabase { db ->
+                    db.messages().receive(chat, packet)
+                    db.messages().enqueue(chat.owner, chat.peer, "Existing queue")
+                    checkNotNull(db.messages().next(chat.owner, chat.peer).first()).id
+                }
+                assertNull(trust.read(remote))
+                assertTrue(trust.approve(remote, "test-pin", "Renamed peer", null))
+                trust.revoke(remote)
+                withDatabase { db ->
+                    val dao = db.messages()
+                    assertTrue(checkNotNull(trust.read(remote)).revoked)
+                    assertEquals(packet.text, dao.find(chat.peer, packet.id.toString())?.body)
+                    assertEquals(original, dao.next(chat.owner, chat.peer).first()?.id)
+                    assertEquals(2, dao.history(chat.owner, chat.peer, 10).first().size)
+                }
+            }
+        } finally {
+            file.close(handle)
+            file.cleanup()
+            context.deleteDatabase(database)
+        }
+        Unit
+    }
 
     @Test fun persistedHistoryAndDeduplicationSurviveReopen() = runBlocking {
         val file = "phase4-test-" + UUID.randomUUID() + ".db"

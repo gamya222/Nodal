@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 6 — BLE-first communication and bounded BLE recovery implemented. Wi-Fi Direct stays available for explicit use.
+Phase 7 — Secure identity, persistent trust, and authenticated sessions. Android device acceptance is pending.
 
 Room persists history and queued messages. On two phones, bidirectional BLE delivery worked offline, and a queued message survived relaunch and delivered after fresh approval. Both phones kept the header, Send button and latest message visible when opening and closing the keyboard.
 
@@ -47,3 +47,10 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 - Nearby Devices offers explicit Wi-Fi Direct discovery and connection alongside BLE. Both transports share the same approval, Room history, queued delivery and acknowledgement logic.
 - Wi-Fi Direct uses Android group formation and bounded foreground TCP framing.
 - Incremental debug assembly and lint passed. The targeted connection and messaging suites passed 30 JVM tests with zero failures or skips.
+
+## Phase 7
+
+- The profile retains its existing UUID and displays a read-only short Nodal ID.
+- BLE and Wi-Fi Direct use the same mutual TLS 1.3 channel, Android Keystore identity keys, and locally pinned contact keys. First contact requires approval. A known peer can reconnect only after authenticating with its pinned key.
+- Trust is stored separately from Room history. Revocation closes an affected session and requires fresh approval. Incompatible builds cannot exchange plaintext.
+- Final non-physical audit fixed a race between incoming cancellation and trust confirmation. All 13 affected JVM tests passed, and incremental debug assembly and lint passed. On-device Keystore, Room, and two-phone transport acceptance remain pending.
