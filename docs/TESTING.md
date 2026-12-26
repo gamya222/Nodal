@@ -176,8 +176,31 @@ Final JVM result was 28 passed, zero failed, and one pre-existing Windows identi
 
 Debug assembly, Android test APK assembly, and lint passed. Lint reported zero errors and 10 warnings, including the enabled custom trust-manager warning for the self-signed TOFU certificate path.
 
-The Android Keystore mutual-TLS and Room history preservation instrumentation regressions compiled. No device was connected, so the on-device regressions and two-phone BLE and Wi-Fi Direct acceptance remain pending. The existing Room schema required no migration.
+The Android Keystore mutual-TLS and Room history preservation instrumentation regressions compiled before devices were available. The existing Room schema required no migration. The on-device results are recorded below.
 
 ### Final non-physical audit
 
 A new coordinator regression reproduced an incoming cancellation race while a trust write was suspended. After the fix, the 10 coordinator tests and 3 TLS tests passed with zero failures or skips. The regression checks that cancellation stops the pending write and prevents a late trust confirmation from opening messaging. Incremental debug assembly and lint passed with zero errors and 10 warnings. The custom trust-manager warning remains enabled. Prior trust-store, identity, facade and instrumentation-build results were reused. No physical tests were performed in this audit.
+
+### Physical acceptance attempt
+
+ADB listed one authorized phone (A059P). The second phone did not appear. Android rejected the data-preserving `adb install -r` of the Phase 7 APK with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` because the installed package and the APK have different signing certificates. The existing app and its data were left in place. Wi-Fi, Bluetooth and mobile data were enabled on the visible phone before and after the attempt. No radio settings were changed.
+
+**Follow-up:** ADB subsequently authorized both phones. The Phase 7 app installed and launched on the Oppo CPH2363. With approval, the older instrumentation-only package was replaced on that phone. AndroidJUnitRunner reported `OK (2 tests)` for `AndroidKeystoreTlsTest.platformTlsAuthenticatesBothKeystoreKeysAndReusesTheLocalIdentity` and `MessageDeliveryTest.phaseFourHistoryAndQueueSurviveTrustInitializationAndRevocation`. The latter verified history and an unchanged queued message ID in a test Room database. Two-phone transport acceptance was exercised separately below.
+
+**Signing follow-up:** Both phones remained authorized. On the A059P, Android retained Nodal package metadata but reported the package uninstalled for every listed user. ADB returned no installed APK path, and the former base APK path could not be read. The original certificate could therefore not be verified from the phone. The Phase 7 APK's public signing certificate matched the local debug keystore. No original or alternate signing configuration was found in the repository or checked local locations. The prior signer mismatch and successful Oppo instrumentation results stand. No installation, app-data cleanup, identity change, or radio change was performed in this follow-up.
+
+### Two-phone Phase 7 acceptance using isolated installations
+
+The original application ID still failed to update on the A059P with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. An incremental debug build under `com.nodal.app.phase7acceptance` installed and launched on the A059P (API 37) and Oppo CPH2363 (API 34). Both isolated profiles started with separate identities, trust and chat data. The original installation and its data were left untouched. These runs cover real BLE and Wi-Fi Direct communication using the isolated profiles. Updating the A059P's legacy installation and exercising its retained data remain unverified.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| First-contact BLE approval and messaging | PASS | The Oppo showed the incoming request and required explicit acceptance. Both phones displayed an approved BLE connection. Synthetic messages traveled in both directions and showed Delivered. |
+| Trusted reconnection and persistence after restart | PASS | Both isolated apps were force-stopped and relaunched. A new BLE request reached the approved state on both phones without a recipient accepting again. |
+| Rename preserves identity | PASS | The A059P kept the same displayed Nodal ID after a profile rename. A focused on-device test independently verified preservation of the full UUID and creation timestamp during another rename. |
+| Queue recovery and history | PASS | A message showed Queued while offline and Delivered after the restart and BLE reconnect. The receiving Room history contained exactly one row for it, and existing test history survived revocation. |
+| Revocation and fresh approval | PASS | A focused instrumentation test called the production trust repository against the A059P's isolated trust store and verified that the real peer was revoked. The Oppo's next BLE request showed Accept on the A059P. Both phones reached the approved state after explicit acceptance. Phase 7 has no user-facing revocation action. |
+| Secure Wi-Fi Direct messaging | PASS | Both phones displayed an approved Wi-Fi Direct connection and exchanged synthetic messages with delivery acknowledgements. The A059P's Room history confirmed receipt from the Oppo. |
+
+The two previously passing Oppo Keystore and Room instrumentation results were reused. The separate isolated A059P acceptance test passed once. The observed sessions used mutual TLS. Emoji was not exercised in this run. Wi-Fi, Bluetooth and mobile-data settings matched their starting values on both phones.
