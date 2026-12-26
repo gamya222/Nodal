@@ -5,6 +5,8 @@ import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.nodal.app.domain.messaging.MessageEnvelope
+import com.nodal.app.data.backup.BackupHistory
+import com.nodal.app.data.backup.BackupSnapshotCodec
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -33,6 +35,17 @@ internal data class ChatMessage(
 ) {
     fun envelope() = MessageEnvelope(UUID.fromString(id), UUID.fromString(sender), UUID.fromString(recipient), created, body)
 }
+
+@Entity
+internal data class PendingBackupRestore(
+    @PrimaryKey val slot: Int = 1,
+    val id: String,
+    val username: String,
+    val created: String,
+    val revision: String,
+    val keyGeneration: String,
+    val contacts: ByteArray,
+)
 
 @Dao
 internal abstract class Messages {
@@ -78,6 +91,43 @@ internal abstract class Messages {
     @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND status!='DELIVERED'")
     abstract suspend fun acknowledge(local: String, peer: String, id: String)
 
+    @Query("SELECT * FROM Conversation WHERE owner=:owner ORDER BY peer LIMIT :limit")
+    abstract suspend fun backupConversations(owner: String, limit: Int): List<Conversation>
+    @Query("SELECT * FROM ChatMessage WHERE owner=:owner ORDER BY seq LIMIT :limit")
+    abstract suspend fun backupMessages(owner: String, limit: Int): List<ChatMessage>
+    @Query("SELECT * FROM ConversationRead WHERE owner=:owner ORDER BY peer LIMIT :limit")
+    abstract suspend fun backupMarkers(owner: String, limit: Int): List<ConversationRead>
+    @Transaction open suspend fun backupHistory(owner: String): BackupHistory = BackupHistory(
+        backupConversations(owner, BackupSnapshotCodec.MAX_PEERS + 1),
+        backupMessages(owner, BackupSnapshotCodec.MAX_MESSAGES + 1),
+        backupMarkers(owner, BackupSnapshotCodec.MAX_PEERS + 1),
+    )
+    @Query("SELECT * FROM PendingBackupRestore WHERE slot=1")
+    abstract suspend fun pendingRestore(): PendingBackupRestore?
+    @Query("DELETE FROM PendingBackupRestore WHERE slot=1")
+    abstract suspend fun finishRestore()
+    @Insert abstract suspend fun stageRestore(restore: PendingBackupRestore)
+    @Query("DELETE FROM Conversation") abstract suspend fun deleteConversations()
+    @Query("DELETE FROM ChatMessage") abstract suspend fun deleteMessages()
+    @Query("DELETE FROM ConversationRead") abstract suspend fun deleteReadMarkers()
+    @Insert abstract suspend fun restoreConversations(rows: List<Conversation>)
+    @Insert abstract suspend fun restoreMessages(rows: List<ChatMessage>)
+    @Insert abstract suspend fun restoreReadMarkers(rows: List<ConversationRead>)
+
+    @Transaction open suspend fun replaceFromBackup(history: BackupHistory, persistMetadata: suspend () -> Unit) {
+        check(pendingRestore() != null)
+        deleteReadMarkers()
+        deleteMessages()
+        deleteConversations()
+        restoreConversations(history.conversations)
+        restoreMessages(history.messages.map {
+            if (it.status in setOf("SENDING", "SENT")) it.copy(status = "QUEUED") else it
+        })
+        restoreReadMarkers(history.markers)
+        persistMetadata()
+        finishRestore()
+    }
+
     @Transaction open suspend fun enqueue(owner: String, peer: String, body: String) {
         require(MessageEnvelope.valid(body) && known(owner, peer) != null)
         val now = System.currentTimeMillis()
@@ -100,7 +150,7 @@ internal abstract class Messages {
     }
 }
 
-@Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class], version = 2, exportSchema = true)
+@Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class, PendingBackupRestore::class], version = 3, exportSchema = true)
 internal abstract class MessageDatabase : RoomDatabase() { abstract fun messages(): Messages }
 
 internal val messageMigration1To2 = object : Migration(1, 2) {
@@ -110,12 +160,18 @@ internal val messageMigration1To2 = object : Migration(1, 2) {
     }
 }
 
+internal val messageMigration2To3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS PendingBackupRestore (slot INTEGER NOT NULL, id TEXT NOT NULL, username TEXT NOT NULL, created TEXT NOT NULL, revision TEXT NOT NULL, keyGeneration TEXT NOT NULL, contacts BLOB NOT NULL, PRIMARY KEY(slot))")
+    }
+}
+
 @Module
 @InstallIn(SingletonComponent::class)
 internal object MessageModule {
     @Provides @Singleton fun messages(@ApplicationContext context: Context): Messages =
         Room.databaseBuilder(context, MessageDatabase::class.java, "nodal-messages.db")
-            .addMigrations(messageMigration1To2)
+            .addMigrations(messageMigration1To2, messageMigration2To3)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                     db.execSQL("UPDATE ChatMessage SET status='QUEUED' WHERE status IN ('SENDING','SENT')")

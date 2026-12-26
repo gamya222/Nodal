@@ -24,6 +24,7 @@ object IdentityModule {
     @Provides @Singleton fun validator() = UsernameValidator()
     @Provides @Singleton fun clock(): Clock = Clock.systemUTC()
     @Provides @Singleton fun uuidFactory(): () -> UUID = UUID::randomUUID
-    @Provides @Singleton fun repository(@ApplicationContext context: Context, validator: UsernameValidator, clock: Clock, uuidFactory: () -> UUID): DeviceIdentityRepository = IdentityDataStoreRepository(context.identityStore, validator, clock, uuidFactory)
+    @Provides @Singleton fun repository(implementation: IdentityDataStoreRepository): DeviceIdentityRepository = implementation
+    @Provides @Singleton fun identityStore(@ApplicationContext context: Context): androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences> = context.identityStore
     @Provides @Singleton fun permissionHistory(@ApplicationContext context: Context): PermissionRequestHistoryRepository = DataStorePermissionRequestHistoryRepository(context.identityStore)
 }

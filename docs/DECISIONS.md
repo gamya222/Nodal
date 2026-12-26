@@ -151,3 +151,44 @@ The initiating phone asks the current contact to prepare the replacement over th
 The replacement must authenticate the same pinned UUID and key over fresh mutual TLS and match the one-time switch ID from the BLE session before it can open delivery. The `nodal-contacts/2` ALPN capability carries switch preparation, readiness and replacement frames. Version 1 remains available for contact features with older builds. Those builds require an idle, explicitly selected Wi-Fi Direct session. A refused or expired switch releases its reservation and allows eligible BLE recovery. Android group matching and cleanup remain scoped to Nodal's discovery run.
 
 The incoming preparation authorizes one provisional socket route on the same Wi-Fi Direct discovery run. The receiver can reconsider an early Android group callback when readiness is sent. It can open a listener before Android supplies the group owner's member list, or use a single member that DNS-SD did not find. An ordinary incoming connection still needs a fresh discovery match. The provisional group cannot be removed by the receiver until the pinned TLS peer proves the matching switch ID and the replacement becomes approved. TCP starts once, after consistent group information and an IPv4 address are available. Any prior run or switch ticket loses authority when the current run ends.
+
+## Phase 9 backup container groundwork
+
+The version 1 container is a single AES-256-GCM record. The complete
+48-byte header is authenticated as additional data. Integers use big-endian
+byte order. The header contains the eight ASCII bytes NODALBKP, then one
+byte each for the container version, payload schema, KDF identifier and
+cipher identifier (all 1). Next are the four-byte PBKDF2 iteration count,
+four-byte plaintext length, 16-byte salt and 12-byte nonce. The remaining
+bytes are the ciphertext followed by the 16-byte authentication tag.
+The codec accepts payload lengths from 1 byte to 16 MiB and rejects
+trailing data. Schema 1 serializes length-prefixed records for the profile, trust, conversations, messages and read markers. The decoder bounds row counts and validates owner and peer relationships, identifiers, duplicate keys, and delivery states. The earlier container groundwork produced no application snapshots.
+
+Version 1 derives a 256-bit key using the platform PBKDF2-HMAC-SHA256
+implementation at a fixed 600,000 iterations. A secure random generator
+supplies a new salt and nonce for each write. The reader rejects other
+KDF parameters before deriving a key. Password configuration generates one random salt and derives the backup key once. Android Keystore wraps that key and salt with a separate AES-GCM key. Each file uses a fresh random 96-bit nonce. Earlier files still require the password used to configure their key. Password changes pause automation. Disabling automation cancels the Android job and removes retained unlocking material. The folder permission and schedule are device settings and are excluded from app backup and transfer.
+
+Phase 8 stores a fingerprint of each peer installation key. Those pins
+cannot authenticate a different installation key generated after restore:
+they do not include a recovery authority. Fresh contact approval is
+required for those peers. A future continuity protocol would need to
+establish a recovery authority through the already authenticated session
+before any replacement, and preserve changed-key rejection and revocation.
+A restored UUID cannot authorize a key. Fully offline peers cannot
+globally enforce a single restored installation or determine which copy
+is newest.
+
+### Snapshot and restore transaction
+
+Export reads Room in one transaction while the identity and trust DataStore writers are held in a fixed order. This gives an overlapping consistency point without copying SQLite files or their WAL. Existing connectivity permissions, BLE state and destination settings stay local to the installation. Oversized exports fail explicitly.
+
+Restore authenticates the full file and validates the snapshot before confirmation and before live writes. It stops the foreground communication owner and waits for its coroutines to exit. The new Keystore key is generated under a fresh installation alias. The old identity and pins are recorded in a dedicated Room rollback journal. Room 2→3 adds only that journal table.
+
+Room replaces history and read markers in one transaction. While the transaction remains open, the app writes the replacement identity and trust records to DataStore. It clears the journal in the same transaction as the history replacement. If the transaction fails or the process dies before commit, SQLite keeps the old history and the startup gate restores the old DataStore values from the journal. If storage prevents rollback, the app keeps communication gated and offers retry. The current local contact journal is limited to 512 KiB so it fits Android’s cursor window. An over-limit restore fails before changing live records.
+
+Pending SENDING and SENT messages return to QUEUED because their transport sessions no longer exist. Other states and original message IDs are preserved. Imported contacts are marked as needing fresh approval through the existing revoked-trust state. On peers holding the old key, the peer owner must remove that trust binding and explicitly approve the new connection. The old binding never authorizes the replacement key. Separate restores of the same file generate different installation keys and will conflict with an already pinned copy.
+
+### Scheduled backups
+
+JobScheduler runs one persisted, optional daily, three-day or weekly job. Android may delay execution for battery or storage conditions. The job uses a persisted document-tree grant, an installation-bound opt-in, and the locally wrapped derived key. A restore changes the installation binding and requires enabling the schedule again. The job serializes writes with manual backup operations, writes a partial document, and publishes the completed document after the output closes. It keeps the newest successful automatic backup in the current selected folder, removes prior scheduler-owned files after success, and reports provider access or cleanup failures. Previous folders and manually chosen files remain user managed. The backup provider must support persistent grants, document creation, rename and deletion for automated rotation.

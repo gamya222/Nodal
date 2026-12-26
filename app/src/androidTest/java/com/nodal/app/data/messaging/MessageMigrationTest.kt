@@ -30,7 +30,7 @@ class MessageMigrationTest {
                 legacy.version = 1
             }
             val database = Room.databaseBuilder(context, MessageDatabase::class.java, filename)
-                .addMigrations(messageMigration1To2).build()
+                .addMigrations(messageMigration1To2, messageMigration2To3).build()
             try {
                 withTimeout(10_000) {
                     val dao = database.messages()

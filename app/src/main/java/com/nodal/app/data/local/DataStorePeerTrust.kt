@@ -25,10 +25,35 @@ internal class DataStorePeerTrust(private val store: DataStore<Preferences>) : P
     @Inject constructor(@ApplicationContext context: Context) : this(context.peerTrust)
 
     override fun observe(peer: UUID) = store.data.map { record(it, peer) }
-    fun observeContacts(): kotlinx.coroutines.flow.Flow<Map<UUID, PeerTrust>> = store.data.map { preferences ->
-        preferences.asMap().keys.asSequence().filter { it.name.endsWith(".revision") }
-            .mapNotNull { runCatching { UUID.fromString(it.name.removeSuffix(".revision")) }.getOrNull() }
-            .mapNotNull { record(preferences, it) }.associateBy { it.id }
+    fun observeContacts() = store.data.map(::contacts)
+    private fun contacts(preferences: Preferences): Map<UUID, PeerTrust> = preferences.asMap().keys.asSequence()
+        .filter { it.name.endsWith(".revision") }
+        .mapNotNull { runCatching { UUID.fromString(it.name.removeSuffix(".revision")) }.getOrNull() }
+        .mapNotNull { record(preferences, it) }.associateBy { it.id }
+
+    internal suspend fun <T : Any> withBackupContacts(block: suspend (List<PeerTrust>) -> T): T {
+        var result: T? = null
+        store.updateData { current ->
+            result = block(contacts(current).values.toList())
+            current
+        }
+        return checkNotNull(result)
+    }
+
+    internal suspend fun restoreContacts(records: List<PeerTrust>, requireApproval: Boolean) {
+        store.edit { preferences ->
+            preferences.clear()
+            for (record in records) {
+                val peer = record.id
+                preferences[stringPreferencesKey("$peer.key")] = record.fingerprint
+                preferences[stringPreferencesKey("$peer.name")] = record.name
+                preferences[booleanPreferencesKey("$peer.revoked")] = requireApproval || record.revoked
+                preferences[longPreferencesKey("$peer.created")] = record.created
+                preferences[longPreferencesKey("$peer.updated")] = record.updated
+                preferences[intPreferencesKey("$peer.version")] = record.keyVersion
+                preferences[stringPreferencesKey("$peer.revision")] = record.revision
+            }
+        }
     }
     override suspend fun read(peer: UUID) = observe(peer).first()
 

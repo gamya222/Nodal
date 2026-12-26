@@ -116,7 +116,7 @@ class ConnectivityViewModel @Inject constructor(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ConnectivityRoute(onBack: () -> Unit, viewModel: ConnectivityViewModel = hiltViewModel()) {
+fun ConnectivityRoute(onBack: () -> Unit, viewModel: ConnectivityViewModel = hiltViewModel(), onBackup: (() -> Unit)? = null) {
     val capabilities = viewModel.capabilities
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -154,6 +154,7 @@ fun ConnectivityRoute(onBack: () -> Unit, viewModel: ConnectivityViewModel = hil
             Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            onBackup?.let { TextButton(onClick = it) { Text("Backup & Restore") } }
             Text("Permissions are optional until communication features are added.")
             Text("Bluetooth hardware: " + if (capabilities.bluetoothAvailable) "available" else "unavailable")
             Text("BLE: " + if (capabilities.bleSupported) "supported" else "unsupported")

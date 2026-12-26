@@ -1,6 +1,7 @@
 package com.nodal.app.data.local
 
 import androidx.datastore.core.DataStore
+import com.nodal.app.data.backup.BackupProfile
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -52,7 +53,44 @@ class IdentityDataStoreRepository @Inject constructor(
         }
     }
     private fun validated(value: String): String = when (val validation = validator.validate(value)) { is UsernameValidation.Valid -> validation.value; is UsernameValidation.Invalid -> error(validation.message) }
-    private fun read(p: Preferences): DeviceIdentity? { val id=p[ID]; val name=p[NAME]; val created=p[CREATED]; if (id==null&&name==null&&created==null) return null; require(id!=null&&name!=null&&created!=null){"Persisted identity is incomplete."}; return DeviceIdentity(UUID.fromString(id),name,Instant.parse(created)) }
-    private suspend fun write(identity: DeviceIdentity) { store.edit { it[ID]=identity.deviceId.toString(); it[NAME]=identity.username; it[CREATED]=identity.createdAt.toString() } }
-    private companion object { val ID=stringPreferencesKey("device_id"); val NAME=stringPreferencesKey("username"); val CREATED=stringPreferencesKey("created_at") }
+    internal suspend fun <T : Any> withBackupProfile(block: suspend (BackupProfile) -> T): T {
+        var result: T? = null
+        store.updateData { current ->
+            val identity = read(current) ?: error("Create a profile before backing up.")
+            val revision = current[REVISION]?.let(UUID::fromString) ?: UUID(0, 0)
+            result = block(BackupProfile(identity, revision))
+            current
+        }
+        return checkNotNull(result)
+    }
+
+    internal suspend fun currentBackupProfile(): BackupProfile? {
+        val preferences = store.data.first()
+        val identity = read(preferences) ?: return null
+        return BackupProfile(identity, preferences[REVISION]?.let(UUID::fromString) ?: UUID(0, 0))
+    }
+
+    internal suspend fun restoreProfile(profile: BackupProfile?, generation: UUID?) = mutex.withLock {
+        store.edit {
+            if (profile == null) {
+                it.remove(ID)
+                it.remove(NAME)
+                it.remove(CREATED)
+                it.remove(REVISION)
+            } else {
+                it[ID] = profile.identity.deviceId.toString()
+                it[NAME] = profile.identity.username
+                it[CREATED] = profile.identity.createdAt.toString()
+                if (profile.revision == UUID(0, 0)) it.remove(REVISION)
+                else it[REVISION] = profile.revision.toString()
+            }
+            if (generation == null) it.remove(KEY_GENERATION)
+            else it[KEY_GENERATION] = generation.toString()
+        }
+        Unit
+    }
+
+    private fun read(p: Preferences): DeviceIdentity? { val id=p[ID]; val name=p[NAME]; val created=p[CREATED]; if (id==null&&name==null&&created==null) return null; require(id!=null&&name!=null&&created!=null){"Persisted identity is incomplete."}; return DeviceIdentity(UUID.fromString(id),name,Instant.parse(created),p[KEY_GENERATION]?.let(UUID::fromString)) }
+    private suspend fun write(identity: DeviceIdentity) { store.edit { it[ID]=identity.deviceId.toString(); it[NAME]=identity.username; it[CREATED]=identity.createdAt.toString(); it[REVISION]=UUID.randomUUID().toString() } }
+    private companion object { val ID=stringPreferencesKey("device_id"); val NAME=stringPreferencesKey("username"); val CREATED=stringPreferencesKey("created_at"); val REVISION=stringPreferencesKey("profile_revision"); val KEY_GENERATION=stringPreferencesKey("key_generation") }
 }

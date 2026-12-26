@@ -15,13 +15,13 @@ import com.nodal.app.presentation.identity.IdentityViewModel
 import com.nodal.app.domain.model.shortNodalId
 
 @Composable
-fun IdentityRoute(onBack: () -> Unit, viewModel: IdentityViewModel = hiltViewModel()) {
+fun IdentityRoute(onBack: () -> Unit, viewModel: IdentityViewModel = hiltViewModel(), restore: (() -> Unit)? = null) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val identity = state.identity
     when {
         state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         identity == null -> ProfileForm("Welcome to Nodal", "Choose a local display name. Nodal works without internet.",
-            "Continue", "", state.saving, state.error, viewModel::save)
+            "Create New Profile", "", state.saving, state.error, restore = restore, save = viewModel::save)
         else -> Home(identity.username, identity.deviceId.toString().shortNodalId(),
             state.saving, state.error, state.saveVersion, viewModel::save, onBack)
     }
@@ -50,7 +50,7 @@ private fun Home(name: String, shortId: String, saving: Boolean, error: String?,
 
 @Composable
 private fun ProfileForm(title: String, description: String, action: String, initialName: String,
-    saving: Boolean, error: String?, save: (String) -> Unit) {
+    saving: Boolean, error: String?, restore: (() -> Unit)? = null, save: (String) -> Unit) {
     var name by rememberSaveable(initialName) { mutableStateOf(initialName) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.Center) {
@@ -61,5 +61,6 @@ private fun ProfileForm(title: String, description: String, action: String, init
         Button(onClick = { save(name) }, enabled = !saving, modifier = Modifier.padding(top = 16.dp)) {
             Text(if (saving) "Saving…" else action)
         }
+        restore?.let { TextButton(onClick = it, enabled = !saving) { Text("Restore Identity & Chats") } }
     }
 }

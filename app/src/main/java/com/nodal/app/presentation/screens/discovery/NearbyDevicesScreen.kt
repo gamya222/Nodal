@@ -103,7 +103,9 @@ internal class NearbyDevicesViewModel @Inject constructor(
 ) : ViewModel() {
     var localIdentity by mutableStateOf<DeviceIdentity?>(null)
         private set
-    val connection = BleConnectionFacade(viewModelScope, server, client, SecureSessions(tlsIdentity::newContext, peerTrust)) { localIdentity }
+    val connection = BleConnectionFacade(viewModelScope, server, client, SecureSessions({ id ->
+        tlsIdentity.newContext(id, localIdentity?.takeIf { it.deviceId == id }?.keyGeneration)
+    }, peerTrust)) { localIdentity }
     private val mutableContactError = MutableStateFlow<String?>(null)
     val contactError = mutableContactError
     val contacts = peerTrust.observeContacts().catch {
@@ -439,6 +441,13 @@ internal class NearbyDevicesViewModel @Inject constructor(
             discoveryLease = null
             tokens.sessionEnded()
         }
+    }
+
+    suspend fun stopForRestore() {
+        leave()
+        val jobs = viewModelScope.coroutineContext[kotlinx.coroutines.Job]?.children?.toList().orEmpty()
+        jobs.forEach { it.cancel() }
+        jobs.forEach { it.join() }
     }
 
     override fun onCleared() = leave()

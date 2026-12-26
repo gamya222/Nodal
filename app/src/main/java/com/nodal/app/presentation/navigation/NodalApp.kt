@@ -10,6 +10,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.layout.Column
+import com.nodal.app.presentation.backup.BackupScreen
+import com.nodal.app.presentation.backup.BackupViewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -42,10 +48,29 @@ const val CONNECTIVITY_ROUTE = "connectivity"
 
 @Composable
 fun NodalApp() {
+    val backup: BackupViewModel = hiltViewModel()
+    val backupState by backup.state.collectAsStateWithLifecycle()
+    var showBackup by rememberSaveable { mutableStateOf(false) }
+    if (!backupState.ready) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (backupState.busy) CircularProgressIndicator()
+            else Column {
+                Text(backupState.notice ?: "Local data is unavailable.")
+                TextButton(onClick = backup::recover) { Text("Retry") }
+            }
+        }
+        return
+    }
     val nav = rememberNavController()
     val identity: IdentityViewModel = hiltViewModel()
-    val foreground: NearbyDevicesViewModel = hiltViewModel()
+    val foreground: NearbyDevicesViewModel = hiltViewModel(key = "discovery-${backupState.foregroundGeneration}")
     val profile by identity.state.collectAsStateWithLifecycle()
+    if (showBackup) {
+        BackupScreen(backup, profile.identity != null,
+            close = { showBackup = false; nav.popBackStack(HOME, inclusive = false) },
+            stop = foreground::stopForRestore)
+        return
+    }
     val connection by foreground.connection.state.collectAsStateWithLifecycle()
     val owner = LocalLifecycleOwner.current
     val backStack by nav.currentBackStackEntryAsState()
@@ -66,7 +91,8 @@ fun NodalApp() {
 
     NavHost(nav, startDestination = HOME) {
         composable(HOME) {
-            if (profile.identity == null) IdentityRoute(onBack = {}, viewModel = identity)
+            if (profile.identity == null) IdentityRoute(onBack = {}, viewModel = identity,
+                restore = { foreground.leave(); showBackup = true })
             else ConversationsScreen(foreground, add = { nav.navigate(NEARBY) }, profile = { nav.navigate(PROFILE) },
                 settings = { nav.navigate(CONNECTIVITY_ROUTE) }, open = ::chat)
         }
@@ -76,7 +102,7 @@ fun NodalApp() {
                 nav.navigate("$CHAT/$peer") { popUpTo(NEARBY) { inclusive = true }; launchSingleTop = true }
             }, viewModel = foreground)
         }
-        composable(CONNECTIVITY_ROUTE) { ConnectivityRoute(onBack = { nav.popBackStack() }) }
+        composable(CONNECTIVITY_ROUTE) { ConnectivityRoute(onBack = { nav.popBackStack() }, onBackup = { foreground.leave(); showBackup = true }) }
         listOf(CHAT, DETAILS).forEach { screen ->
             composable("$screen/{peer}") { entry ->
                 val local = profile.identity?.deviceId?.toString().orEmpty()

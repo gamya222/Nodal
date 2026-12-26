@@ -271,3 +271,36 @@ The targeted run reported **42 passed, 0 failed, 0 skipped**. It covered early g
 **Physical retest: PASS.** Both isolated APKs updated in place. In one explicit switch from an active BLE chat, the Oppo accepted the prepared Wi-Fi Direct route as group owner while Android reported zero members. It released the old BLE owner, started TCP, and authenticated the matching replacement. The A059P joined as client. Both returned to the same chat over Wi-Fi Direct. Room recorded exactly one Delivered row on the A059P and one received row on the Oppo for the same test message. Normal disconnect returned both Android Wi-Fi Direct stacks to Idle. The original radio settings, identity DataStore bytes, conversation keys, and legacy history matched their baselines. No second attempt was made.
 
 Activity recreation, three-device scheduling, and physical emoji delivery remain separate unverified items. The original A059P app's upgrade remains unverified because of the signing mismatch. The successful reservation trace verifies the zero-member callback case on these phones. It does not establish that the earlier attempt supplied the same group-info payload.
+
+## Phase 9 backup container groundwork
+
+The focused BackupContainerTest exercises round-trip encryption, fresh
+salt/nonce output, wrong passwords, tampered salt, nonce, ciphertext and
+tag, unsupported versions, excessive KDF and size parameters, truncation,
+and trailing bytes. BackupSnapshotTest exercises authenticated application payload round trips, preservation of profile, contact, conversation and queued message records, password recovery for credential-written files, duplicate and relationship checks, and the payload size limit.
+
+BackupRestoreTest uses production Room, DataStore and Android Keystore to check replacement confirmation, stable IDs, fresh installation fingerprints, renewed approval, and recovery from a failure after DataStore writes but before the Room commit. The instrumented migration test uses both Room migrations. Run those instrumentation cases during device acceptance. Also exercise the actual SAF documents and folder providers, periodic job scheduling, cancellation, lost grants or Keystore keys, password changes, process death, and fresh approval against a device still pinning the original key.
+
+The final targeted JVM run reported **48 passed, 0 failed, 1 skipped**. The existing Windows atomic-rename diagnostic remains skipped. Incremental debug and instrumentation APK assembly passed. Lint passed with **0 errors and 9 warnings**. The compiled Android cases also cover scheduling, cancellation, lost folder permission and missing Keystore material using the production backup controller with controlled scheduling and grant inputs. The Android cases were compiled for physical acceptance.
+
+## Phase 9 physical acceptance
+
+The Phase 9 app was installed on an Oppo CPH2363 and a Samsung SM-M115F using ADB. The Samsung accepted the matching instrumentation APK and reported **OK (5 tests)** for BackupRestoreTest and MessageMigrationTest. The Oppo already held a differently signed instrumentation package, which was preserved. An additional APK built from the same source with application ID com.nodal.app.phase9acceptance provided a fresh restore target on the Oppo. Existing packages and app data were preserved and the initial Wi-Fi, Bluetooth and mobile-data settings matched their final values on both phones.
+
+| Check | Result | Observed evidence |
+| --- | --- | --- |
+| Password-protected manual backup | PASS | Android's document picker saved the encrypted backup. The app updated its last successful backup time. A subsequent export contained a synthetic chat with one delivered message and one pending message. |
+| Restore into a fresh installation | PASS | The isolated Oppo installation opened onboarding, selected the populated file through Android's document picker, authenticated it, and confirmed restore. |
+| Identity, trust records and message state | PASS | The full conversation owner and peer IDs, message IDs, timestamps, and contact fingerprint matched the source. The isolated database contained one conversation, one previously delivered message and one queued message. Imported trust required renewed approval. |
+| Wrong password | PASS | The restored installation displayed the authentication error. The profile, trust, conversation, message IDs and delivery states matched the pre-attempt values. |
+| Corrupted backup | PASS | The correct password could not authenticate a copy with altered ciphertext. The same stored records remained unchanged. |
+| Automatic backup | PASS | A real JobScheduler invocation wrote a completed encrypted file to the folder selected in Android's picker and updated the success status. The job was triggered on demand for acceptance. |
+| Disable automatic backup | PASS | Disabling removed the scheduled job. A later forced invocation reported that the job did not exist. |
+| Missing folder access | PASS | Temporarily making the selected folder unavailable caused the real job to show a recoverable storage-access error and preserve the previous success time. The test restored the folder. The Android instrumentation case separately exercised a missing persisted grant. |
+| Interrupted restore recovery | PASS | On-device instrumentation injected an interruption after DataStore writes and before Room commit. Production rollback kept the old conversation rows and restored the previous profile and trust. The test used controlled interruption rather than killing the live app process. |
+| Changed key and renewed approval | PASS | The Samsung rejected the restored peer with its old pin, and no queued message arrived. The tester explicitly removed the old synthetic binding, retried, and accepted the incoming approval prompt on the restored installation. |
+| Queued delivery exactly once | PASS | The restored sender reached Delivered. The Samsung stored exactly one received row carrying the original queued message ID. |
+
+The synthetic BLE session was disconnected. Temporary backup files and the generated test password were removed. The app and isolated acceptance installation remain installed. The standard debug APK was regenerated at its usual output path after the isolated build.
+
+**PHASE 9 PHYSICALLY ACCEPTED**

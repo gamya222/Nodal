@@ -64,9 +64,9 @@ internal fun nodalTlsContext(key: PrivateKey, certificate: X509Certificate): SSL
 @Singleton
 internal class DeviceTlsIdentity @Inject constructor() {
     @Synchronized
-    fun newContext(id: UUID): SSLContext {
+    fun newContext(id: UUID, generation: UUID? = null): SSLContext {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val alias = "nodal-tls-v1-$id"
+        val alias = if (generation == null) "nodal-tls-v1-$id" else "nodal-tls-v1-$id-$generation"
         if (!store.containsAlias(alias)) {
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").apply {
                 initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
