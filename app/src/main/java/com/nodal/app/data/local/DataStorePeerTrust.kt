@@ -25,6 +25,11 @@ internal class DataStorePeerTrust(private val store: DataStore<Preferences>) : P
     @Inject constructor(@ApplicationContext context: Context) : this(context.peerTrust)
 
     override fun observe(peer: UUID) = store.data.map { record(it, peer) }
+    fun observeContacts(): kotlinx.coroutines.flow.Flow<Map<UUID, PeerTrust>> = store.data.map { preferences ->
+        preferences.asMap().keys.asSequence().filter { it.name.endsWith(".revision") }
+            .mapNotNull { runCatching { UUID.fromString(it.name.removeSuffix(".revision")) }.getOrNull() }
+            .mapNotNull { record(preferences, it) }.associateBy { it.id }
+    }
     override suspend fun read(peer: UUID) = observe(peer).first()
 
     override suspend fun approve(peer: UUID, fingerprint: String, name: String, previous: PeerTrust?): Boolean {
@@ -52,10 +57,38 @@ internal class DataStorePeerTrust(private val store: DataStore<Preferences>) : P
 
     override suspend fun revoke(peer: UUID) {
         store.edit {
-            it[booleanPreferencesKey("$peer.revoked")] = true
-            it[longPreferencesKey("$peer.updated")] = System.currentTimeMillis()
-            it[stringPreferencesKey("$peer.revision")] = UUID.randomUUID().toString()
+            markRevoked(it, peer)
         }
+    }
+
+    override suspend fun updateProfile(peer: UUID, revision: String, name: String): Boolean =
+        editBinding(peer, revision) {
+            val key = stringPreferencesKey("$peer.name")
+            if (it[key] != name) {
+                it[key] = name
+                it[longPreferencesKey("$peer.updated")] = System.currentTimeMillis()
+            }
+        }
+
+    override suspend fun revokeCurrent(peer: UUID, revision: String): Boolean =
+        editBinding(peer, revision) { markRevoked(it, peer) }
+
+    private suspend fun editBinding(peer: UUID, revision: String,
+        change: (androidx.datastore.preferences.core.MutablePreferences) -> Unit): Boolean {
+        var changed = false
+        store.edit { preferences ->
+            val current = record(preferences, peer) ?: return@edit
+            if (current.revoked || current.revision != revision) return@edit
+            change(preferences)
+            changed = true
+        }
+        return changed
+    }
+
+    private fun markRevoked(preferences: androidx.datastore.preferences.core.MutablePreferences, peer: UUID) {
+        preferences[booleanPreferencesKey("$peer.revoked")] = true
+        preferences[longPreferencesKey("$peer.updated")] = System.currentTimeMillis()
+        preferences[stringPreferencesKey("$peer.revision")] = UUID.randomUUID().toString()
     }
 
     private fun record(p: Preferences, peer: UUID): PeerTrust? {

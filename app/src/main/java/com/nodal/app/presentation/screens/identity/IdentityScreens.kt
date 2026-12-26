@@ -15,7 +15,7 @@ import com.nodal.app.presentation.identity.IdentityViewModel
 import com.nodal.app.domain.model.shortNodalId
 
 @Composable
-fun IdentityRoute(onConnectivity: () -> Unit, onNearby: () -> Unit, viewModel: IdentityViewModel = hiltViewModel()) {
+fun IdentityRoute(onBack: () -> Unit, viewModel: IdentityViewModel = hiltViewModel()) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val identity = state.identity
     when {
@@ -23,12 +23,12 @@ fun IdentityRoute(onConnectivity: () -> Unit, onNearby: () -> Unit, viewModel: I
         identity == null -> ProfileForm("Welcome to Nodal", "Choose a local display name. Nodal works without internet.",
             "Continue", "", state.saving, state.error, viewModel::save)
         else -> Home(identity.username, identity.deviceId.toString().shortNodalId(),
-            state.saving, state.error, state.saveVersion, viewModel::save, onConnectivity, onNearby)
+            state.saving, state.error, state.saveVersion, viewModel::save, onBack)
     }
 }
 
 @Composable
-private fun Home(name: String, shortId: String, saving: Boolean, error: String?, saveVersion: Long, save: (String) -> Unit, onConnectivity: () -> Unit, onNearby: () -> Unit) {
+private fun Home(name: String, shortId: String, saving: Boolean, error: String?, saveVersion: Long, save: (String) -> Unit, onBack: () -> Unit) {
     var editing by rememberSaveable { mutableStateOf(false) }
     var editVersion by rememberSaveable { mutableLongStateOf(saveVersion) }
     LaunchedEffect(saveVersion) { if (editing && saveVersion > editVersion) editing = false }
@@ -39,12 +39,11 @@ private fun Home(name: String, shortId: String, saving: Boolean, error: String?,
     } else {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("Nodal", style = MaterialTheme.typography.displaySmall)
+            TextButton(onClick = onBack) { Text("Back") }
+            Text("Profile", style = MaterialTheme.typography.displaySmall)
             Text(name, style = MaterialTheme.typography.headlineSmall)
             Text("Nodal ID: $shortId")
             Button(onClick = { editVersion = saveVersion; editing = true }) { Text("Edit profile") }
-            Button(onClick = onConnectivity) { Text("Connectivity settings") }
-            Button(onClick = onNearby) { Text("Nearby Devices") }
         }
     }
 }

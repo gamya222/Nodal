@@ -165,4 +165,23 @@ class BleConnectionFacadeTest {
         facade.requestConnection(1); client.listener.ready(); runCurrent(); facade.cancel(); runCurrent(); assertEquals(ConnectionPhase.DISCONNECTED, facade.state.value.phase)
         facade.unavailable("Bluetooth unavailable"); assertEquals(ConnectionPhase.FAILED, facade.state.value.phase); assertTrue(client.closed >= 2)
     }
+
+    @Test fun foregroundStopRejectsLateInboundAndAllowsNewRequestsAfterResume() = runTest {
+        val server = Server()
+        val client = Client()
+        val facade = BleConnectionFacade(backgroundScope, server, client) { identity() }
+        val request = ConnectionControlProtocol.encode(
+            ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.REQUEST, UUID.randomUUID(), 4, "Peer".encodeToByteArray()),
+        )
+        runCurrent()
+        facade.setForeground(false)
+        server.frames.emit(ServerInbound("late", request))
+        runCurrent()
+        assertEquals(ConnectionPhase.DISCONNECTED, facade.state.value.phase)
+        assertFalse(facade.wifiListener.reserve(WifiLink()))
+        facade.setForeground(true)
+        server.frames.emit(ServerInbound("current", request))
+        runCurrent()
+        assertEquals(ConnectionPhase.INCOMING_PENDING, facade.state.value.phase)
+    }
 }

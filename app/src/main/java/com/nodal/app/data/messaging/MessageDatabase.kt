@@ -2,6 +2,8 @@ package com.nodal.app.data.messaging
 
 import android.content.Context
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.nodal.app.domain.messaging.MessageEnvelope
 import dagger.Module
 import dagger.Provides
@@ -14,6 +16,14 @@ import javax.inject.Singleton
 
 @Entity(primaryKeys = ["owner", "peer"])
 internal data class Conversation(val owner: String, val peer: String, val name: String)
+
+@Entity(primaryKeys = ["owner", "peer"])
+internal data class ConversationRead(val owner: String, val peer: String, val readThrough: Long)
+
+internal data class ConversationSummary(
+    @Embedded val conversation: Conversation,
+    val preview: String?, val lastMessageAt: Long?, val unread: Int, val pending: Boolean, val failed: Boolean,
+)
 
 @Entity(indices = [Index(value = ["sender", "id"], unique = true), Index(value = ["owner", "peer", "seq"])])
 internal data class ChatMessage(
@@ -29,6 +39,25 @@ internal abstract class Messages {
     @Upsert abstract suspend fun remember(conversation: Conversation)
     @Query("SELECT * FROM Conversation WHERE owner=:owner ORDER BY name,peer")
     abstract fun conversations(owner: String): Flow<List<Conversation>>
+    @Query("""
+        SELECT c.*, latest.body AS preview, latest.stored AS lastMessageAt,
+          (SELECT COUNT(*) FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer
+            AND m.sender=c.peer AND m.seq>COALESCE(r.readThrough,0)) AS unread,
+          EXISTS(SELECT 1 FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer
+            AND m.sender=c.owner AND m.status IN ('QUEUED','SENDING','SENT')) AS pending,
+          EXISTS(SELECT 1 FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer
+            AND m.sender=c.owner AND m.status='RETRY_REQUIRED') AS failed
+        FROM Conversation c
+        LEFT JOIN ConversationRead r ON r.owner=c.owner AND r.peer=c.peer
+        LEFT JOIN ChatMessage latest ON latest.seq=(SELECT MAX(m.seq) FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer)
+        WHERE c.owner=:owner ORDER BY latest.seq DESC,c.name,c.peer
+    """)
+    abstract fun summaries(owner: String): Flow<List<ConversationSummary>>
+    @Query("""
+        INSERT INTO ConversationRead(owner,peer,readThrough) VALUES(:owner,:peer,:through)
+        ON CONFLICT(owner,peer) DO UPDATE SET readThrough=MAX(readThrough,excluded.readThrough)
+    """)
+    abstract suspend fun markRead(owner: String, peer: String, through: Long)
     @Query("SELECT * FROM Conversation WHERE owner=:owner AND peer=:peer")
     abstract suspend fun known(owner: String, peer: String): Conversation?
     @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer ORDER BY seq DESC LIMIT :limit")
@@ -71,14 +100,22 @@ internal abstract class Messages {
     }
 }
 
-@Database(entities = [ChatMessage::class, Conversation::class], version = 1, exportSchema = true)
+@Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class], version = 2, exportSchema = true)
 internal abstract class MessageDatabase : RoomDatabase() { abstract fun messages(): Messages }
+
+internal val messageMigration1To2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS ConversationRead (owner TEXT NOT NULL, peer TEXT NOT NULL, readThrough INTEGER NOT NULL, PRIMARY KEY(owner, peer))")
+        db.execSQL("INSERT INTO ConversationRead SELECT owner, peer, MAX(seq) FROM ChatMessage GROUP BY owner, peer")
+    }
+}
 
 @Module
 @InstallIn(SingletonComponent::class)
 internal object MessageModule {
     @Provides @Singleton fun messages(@ApplicationContext context: Context): Messages =
         Room.databaseBuilder(context, MessageDatabase::class.java, "nodal-messages.db")
+            .addMigrations(messageMigration1To2)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                     db.execSQL("UPDATE ChatMessage SET status='QUEUED' WHERE status IN ('SENDING','SENT')")

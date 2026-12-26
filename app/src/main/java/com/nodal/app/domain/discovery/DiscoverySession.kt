@@ -34,6 +34,7 @@ internal class DiscoveryException(val issue: DiscoveryIssue, val code: Int? = nu
 internal interface DiscoveryRadio {
     fun blockingIssue(): DiscoveryIssue?
     fun scan(result: (ByteArray?, Int?) -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable
+    fun scanForReconnect(result: (ByteArray?, Int?) -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable = scan(result, failure)
     fun advertise(token: Long, windowMs: Long, ready: () -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable
 }
 
@@ -75,20 +76,23 @@ internal class DiscoverySession(
     }
 
     private var run: Run? = null
+    val localToken: Long? get() = run?.token
     private val mutableState = MutableStateFlow(DiscoveryState())
     val state = mutableState.asStateFlow()
 
-    fun start(windowMs: Long = durationMs) {
+    fun start(windowMs: Long = durationMs, rotateTokenAfterMs: Long? = null) {
         if (!scope.isActive || !state.value.canStart || run != null) return
         radio.blockingIssue()?.let {
             mutableState.value = DiscoveryState(DiscoveryPhase.FAILED, issue = it)
             return
         }
-        val current = Run(tokens.sessionStarted())
+        val current = Run(tokens.sessionStarted(rotateTokenAfterMs))
         run = current
         mutableState.value = DiscoveryState(DiscoveryPhase.STARTING, advertising = AdvertisingStatus.STARTING)
         try {
-            val scan = radio.scan({ bytes, rssi -> observe(current, bytes, rssi) }, { fail(current, it) })
+            val result: (ByteArray?, Int?) -> Unit = { bytes, rssi -> observe(current, bytes, rssi) }
+            val failure: (DiscoveryException) -> Unit = { fail(current, it) }
+            val scan = if (rotateTokenAfterMs == null) radio.scan(result, failure) else radio.scanForReconnect(result, failure)
             if (run !== current) {
                 scan.close()
                 return

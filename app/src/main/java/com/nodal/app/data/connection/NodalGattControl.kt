@@ -47,6 +47,7 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
     private var server: BluetoothGattServer? = null
     private var ready = false
     private var completion: ((Boolean) -> Unit)? = null
+    private var generation = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val devices = mutableMapOf<String, BluetoothDevice>()
     private val notifications = NotificationQueue(::submitNotification, { handler.postDelayed(it, 5_000) }, handler::removeCallbacks)
@@ -55,12 +56,25 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
         if (ready) return result(true)
         if (context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return result(false)
         completion = result
+        if (server != null) return
         val manager = context.getSystemService(BluetoothManager::class.java) ?: return complete(false)
-        val opened = manager.openGattServer(context, callback) ?: return complete(false)
+        val opened = manager.openGattServer(context, callback(++generation)) ?: return complete(false)
         server = opened
         if (!opened.addService(service())) close()
     }
-    fun close() { notifications.cancel(); ready = false; subscribers.clear(); invalidNotifications.clear(); reassembly.clear(); devices.clear(); try { if (permitted()) server?.close() } catch (_: SecurityException) { }; server = null; completion?.invoke(false); completion = null }
+    fun close() {
+        generation++
+        val opened = server
+        server = null
+        ready = false
+        notifications.cancel()
+        subscribers.clear()
+        invalidNotifications.clear()
+        reassembly.clear()
+        devices.clear()
+        try { opened?.close() } catch (_: SecurityException) { }
+        complete(false)
+    }
     override fun disconnectPeer(peer: String) {
         val device = devices[peer] ?: return
         if (permitted()) try { server?.cancelConnection(device) } catch (_: SecurityException) { }
@@ -85,15 +99,27 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
         } catch (_: SecurityException) { false }
         return accepted
     }
-    private fun complete(value: Boolean) { ready = value; completion?.invoke(value); completion = null }
+    private fun complete(value: Boolean) {
+        ready = value
+        val finished = completion
+        completion = null
+        finished?.invoke(value)
+    }
     private fun service() = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY).apply {
         addCharacteristic(BluetoothGattCharacteristic(CLIENT_TO_SERVER_UUID, BluetoothGattCharacteristic.PROPERTY_WRITE, BluetoothGattCharacteristic.PERMISSION_WRITE).apply { writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT })
         addCharacteristic(BluetoothGattCharacteristic(SERVER_TO_CLIENT_UUID, BluetoothGattCharacteristic.PROPERTY_NOTIFY, 0).apply { addDescriptor(BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE)) })
     }
-    private val callback = object : BluetoothGattServerCallback() {
-        override fun onServiceAdded(status: Int, service: BluetoothGattService) { if (service.uuid == SERVICE_UUID) complete(status == BluetoothGatt.GATT_SUCCESS) }
+    private fun callback(owner: Long) = object : BluetoothGattServerCallback() {
+        private fun dispatch(action: () -> Unit) {
+            handler.post { if (owner == generation && server != null) action() }
+        }
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) = dispatch {
+            if (service.uuid == SERVICE_UUID) {
+                if (status == BluetoothGatt.GATT_SUCCESS) complete(true) else close()
+            }
+        }
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            handler.post {
+            dispatch {
                 if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothGatt.STATE_CONNECTED) {
                     devices[device.address] = device
                     connectedMutable.tryEmit(device)
@@ -109,24 +135,30 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
             }
         }
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
-            handler.post { notifications.completed(device.address, status == BluetoothGatt.GATT_SUCCESS) }
+            dispatch { notifications.completed(device.address, status == BluetoothGatt.GATT_SUCCESS) }
         }
         override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
-            val valid = characteristic.uuid == CLIENT_TO_SERVER_UUID && !preparedWrite && offset == 0 && value.isNotEmpty()
-            if (responseNeeded && permitted()) try { server?.sendResponse(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: SecurityException) { }
-            if (valid) reassembly.getOrPut(device.address) { ControlFragments.Reassembler() }.accept(value)?.let { inboundMutable.tryEmit(Inbound(device, it)) }
+            val payload = value.copyOf()
+            dispatch {
+                val valid = characteristic.uuid == CLIENT_TO_SERVER_UUID && !preparedWrite && offset == 0 && payload.isNotEmpty()
+                if (responseNeeded && permitted()) try { server?.sendResponse(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: SecurityException) { }
+                if (valid) reassembly.getOrPut(device.address) { ControlFragments.Reassembler() }.accept(payload)?.let { inboundMutable.tryEmit(Inbound(device, it)) }
+            }
         }
         override fun onDescriptorWriteRequest(device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
-            val valid = descriptor.uuid == CCCD_UUID && !preparedWrite && offset == 0 && (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) || value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE))
-            if (valid) {
-                if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
-                    devices[device.address] = device
-                    subscribers += device.address
-                } else {
-                    subscribers -= device.address
+            val payload = value.copyOf()
+            dispatch {
+                val enable = payload.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                val valid = descriptor.uuid == CCCD_UUID && !preparedWrite && offset == 0 &&
+                    (enable || payload.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE))
+                if (valid) {
+                    if (enable) {
+                        devices[device.address] = device
+                        subscribers += device.address
+                    } else subscribers -= device.address
                 }
+                if (responseNeeded && permitted()) try { server?.sendResponse(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: SecurityException) { }
             }
-            if (responseNeeded && permitted()) try { server?.sendResponse(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: SecurityException) { }
         }
     }
     private fun permitted() = context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED

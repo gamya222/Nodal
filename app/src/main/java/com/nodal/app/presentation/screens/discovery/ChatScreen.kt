@@ -18,14 +18,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import java.util.UUID
 
 @Composable
-internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, back: () -> Unit) {
+internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, back: () -> Unit, details: () -> Unit) {
     BackHandler(onBack = back)
     val connection by vm.connection.state.collectAsStateWithLifecycle()
     val online = connection.messagingSession != null && connection.peer?.deviceId.toString() == conversation.peer
+    val contacts by vm.contacts.collectAsStateWithLifecycle()
+    val contact = contacts[UUID.fromString(conversation.peer)]
     var limit by rememberSaveable(conversation.peer) { mutableIntStateOf(50) }
-    val rows by remember(conversation, limit) {
+    val rows by remember(conversation.owner, conversation.peer, limit) {
         vm.messages.history(conversation.owner, conversation.peer, limit)
     }.collectAsStateWithLifecycle(emptyList())
     val list = rememberLazyListState()
@@ -35,21 +38,25 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
     var error by remember { mutableStateOf<String?>(null) }
     val deliveryError by vm.delivery.error.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    LaunchedEffect(rows.firstOrNull()?.seq) {
+        val through = rows.firstOrNull()?.seq ?: return@LaunchedEffect
+        try { vm.messages.markRead(conversation.owner, conversation.peer, through) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { error = "Could not update the read status." }
+    }
     // NodalTheme consumes the safe drawing insets, including the keyboard.
     Column(Modifier.fillMaxSize().padding(start = 12.dp, top = 12.dp, end = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = back) { Text("Back") }
-            Text(conversation.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            TextButton(onClick = details, modifier = Modifier.weight(1f)) {
+                Text(contact?.name ?: conversation.name, style = MaterialTheme.typography.titleLarge)
+            }
             if (online) TextButton(onClick = vm.connection::disconnect) { Text("Disconnect") }
         }
         Text(if (online) "Connected over ${connection.transport?.label ?: "approved transport"}" else "Offline · Messages will queue")
         if (!online) {
             vm.transportStatus?.let { Text(it) }
-            if (vm.automatic && !connection.finishing && connection.messagingSession == null &&
-                connection.phase in setOf(com.nodal.app.domain.connection.ConnectionPhase.DISCONNECTED,
-                    com.nodal.app.domain.connection.ConnectionPhase.FAILED, com.nodal.app.domain.connection.ConnectionPhase.REJECTED)) {
-                TextButton(onClick = { vm.autoConnect(java.util.UUID.fromString(conversation.peer)) }) { Text("Auto connect") }
-            }
+            if (contact?.revoked == true) Text("Contact removed. Approve again to deliver queued messages.")
         }
         Text("Development chat · No end-to-end encryption", style = MaterialTheme.typography.bodySmall)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true) {

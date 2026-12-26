@@ -15,10 +15,14 @@ internal class DiscoveryTokenProvider(
     private var token: Long? = null
     private var activeSessions = 0
     private var lastEndedAt = 0L
+    private var createdAt = 0L
 
-    fun sessionStarted(): Long {
+    fun sessionStarted(rotateIfOlderThanMs: Long? = null): Long {
         val current = token
-        val selected = if (current == null || (activeSessions == 0 && now() - lastEndedAt >= inactivityGraceMs)) {
+        val time = now()
+        val expired = rotateIfOlderThanMs?.let { time - createdAt >= it } == true
+        val selected = if (current == null || (activeSessions == 0 && (time - lastEndedAt >= inactivityGraceMs || expired))) {
+            createdAt = time
             newToken()
         } else {
             current

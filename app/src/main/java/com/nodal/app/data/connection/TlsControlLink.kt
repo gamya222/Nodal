@@ -37,6 +37,8 @@ internal class TlsControlLink(
     private val authenticated: suspend (TlsPeer) -> Unit,
     private val receive: (ByteArray) -> Unit,
     private val failure: () -> Unit,
+    private val offerContactsProtocol: Boolean = true,
+    private val offerWifiHandoff: Boolean = true,
 ) : ConnectionTransport {
     private sealed interface Event {
         class Wire(val bytes: ByteArray) : Event
@@ -56,6 +58,12 @@ internal class TlsControlLink(
                 val engine = context().createSSLEngine().apply {
                     useClientMode = client
                     enabledProtocols = arrayOf("TLSv1.3")
+                    if (offerContactsProtocol) {
+                        sslParameters = sslParameters.apply {
+                            applicationProtocols = if (offerWifiHandoff) arrayOf("nodal-contacts/2", "nodal-contacts/1")
+                                else arrayOf("nodal-contacts/1")
+                        }
+                    }
                     if (!client) needClientAuth = true
                     beginHandshake()
                 }
@@ -123,7 +131,9 @@ internal class TlsControlLink(
                     HandshakeStatus.FINISHED, HandshakeStatus.NOT_HANDSHAKING -> {
                         if (!ready) {
                             val leaf = engine.session.peerCertificates.single() as X509Certificate
-                            val peer = tlsPeer(leaf)
+                            val protocol = engine.applicationProtocol
+                            val peer = tlsPeer(leaf).copy(contactsProtocol = protocol in setOf("nodal-contacts/1", "nodal-contacts/2"),
+                                wifiHandoffProtocol = protocol == "nodal-contacts/2")
                             withContext(foreground) {
                                 if (!closed) {
                                     ready = true

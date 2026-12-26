@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 7 — Secure identity, persistent trust, and authenticated sessions. Physical acceptance passed on two isolated Android installations.
+Phase 8 — Contacts, foreground trusted reconnection, and profile synchronization. The core two-phone checks and explicit BLE-to-Wi-Fi Direct switch passed on the isolated installations. Activity recreation, three-device scheduling, and physical emoji delivery are still unverified.
 
 Room persists history and queued messages. On two phones, bidirectional BLE delivery worked offline, and a queued message survived relaunch and delivered after fresh approval. Both phones kept the header, Send button and latest message visible when opening and closing the keyboard.
 
@@ -56,3 +56,14 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 - Final non-physical audit fixed a race between incoming cancellation and trust confirmation. All 13 affected JVM tests passed. Incremental debug assembly and lint passed with 0 errors and 10 warnings.
 - On-device Keystore and Room regression tests passed on the Oppo. Two isolated installations passed BLE approval and messaging, trusted reconnection after restart, identity preservation after a rename, revocation and fresh approval, exactly-once receipt of the tested queued message, and secure Wi-Fi Direct messaging.
 - A signing mismatch blocked an in-place update of the original A059P package. Its original data was preserved, and migration of that installation remains unverified. [Testing notes](docs/TESTING.md#two-phone-phase-7-acceptance-using-isolated-installations) record the acceptance evidence and limitations.
+
+## Phase 8
+
+- Nodal opens to conversations. Add Contact opens BLE discovery and a newly approved connection opens its chat. Profile, connectivity settings, and contact details are accessible from the conversation experience.
+- A single foreground owner uses bounded BLE discovery and retry scheduling for saved contacts. Contact selection and message queues still use full authenticated UUIDs. Wi-Fi Direct remains an explicit choice.
+- Negotiated encrypted profile updates refresh saved names and open chats. Contact removal closes the delivery gate, revokes trust, and sends a notice over an active compatible link when possible. Chat history and queued messages remain local.
+- Room migration 1→2 adds conversation read markers. Existing conversation rows, message IDs, delivery states, identity and trust formats are preserved.
+- All 53 targeted JVM tests passed. Incremental debug and Android test APK assembly passed, and lint reported 0 errors and 10 warnings. The host SQLite migration check and A059P Android Room migration test passed.
+- Both isolated installations migrated in place with identity and existing history preserved. Physical checks passed for trusted BLE reconnection after restart and Bluetooth loss, live and offline rename, connected and offline removal, fresh approval, and queued delivery. Explicit Wi-Fi Direct passed from idle. The active BLE-to-Wi-Fi Direct switch failed on the observed attempt. See [device results](docs/TESTING.md#phase-8-observed-device-results).
+- Stabilization added authenticated readiness on both sides before an explicit active BLE-to-Wi-Fi Direct switch. The receiver can release BLE before Android reports the disconnect. A fresh pinned TLS session and a matching switch ID gate delivery. All 38 targeted JVM tests passed, debug assembly passed, and lint reported 0 errors and 10 warnings. The single physical retest reached Android group formation, but the Oppo did not reserve the replacement and TCP timed out. Both phones recovered over BLE. See [stabilization results](docs/TESTING.md#phase-8-active-ble-to-wi-fi-direct-stabilization).
+- The reservation correction lets the prepared receiver open a provisional socket when Android reports a group before its member list or DNS-SD result. The matching authenticated replacement grants group ownership. All 42 targeted JVM tests passed, debug and isolated APK builds passed, and lint reported 0 errors and 10 warnings. In one physical retest, the Oppo reserved the replacement with zero listed members, both phones switched to authenticated Wi-Fi Direct, a message delivered once, and disconnect released the group. See [reservation results](docs/TESTING.md#phase-8-replacement-reservation-correction).

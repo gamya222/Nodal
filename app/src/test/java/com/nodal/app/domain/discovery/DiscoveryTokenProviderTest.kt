@@ -4,6 +4,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class DiscoveryTokenProviderTest {
+    @Test fun agedAutomaticTokenRotatesOnlyAfterTheLastLeaseEnds() {
+        var now = 0L
+        var next = 1L
+        val provider = DiscoveryTokenProvider({ now }) { next++ }
+        assertEquals(1L, provider.sessionStarted(rotateIfOlderThanMs = 120_000))
+        now = 120_000
+        assertEquals(1L, provider.sessionStarted(rotateIfOlderThanMs = 120_000))
+        provider.sessionEnded()
+        provider.sessionEnded()
+        assertEquals(2L, provider.sessionStarted(rotateIfOlderThanMs = 120_000))
+        provider.sessionEnded()
+    }
+
     @Test fun generatesEightByteTokenOnFirstStart() {
         var generated = 0
         val provider = DiscoveryTokenProvider({ 0L }, newToken = {

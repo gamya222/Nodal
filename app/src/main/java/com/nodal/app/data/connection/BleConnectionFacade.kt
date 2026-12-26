@@ -14,8 +14,12 @@ import com.nodal.app.domain.connection.PeerTrustStore
 import com.nodal.app.domain.model.DeviceIdentity
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.net.ssl.SSLContext
 
 internal class SecureSessions(val context: (UUID) -> SSLContext, val trust: PeerTrustStore)
@@ -31,6 +35,7 @@ internal class BleConnectionFacade(
     private val coordinator = ConnectionCoordinator(scope, localIdentity)
     val state: StateFlow<ConnectionState> = coordinator.state
     fun messagingReceiver(receiver: (UUID, MessageEnvelope) -> Unit) { coordinator.onMessage = receiver }
+    fun syncProfile() = coordinator.syncProfile()
     fun transmit(session: UUID, envelope: MessageEnvelope, completed: (Boolean) -> Unit) =
         coordinator.transmitMessage(session, envelope, completed)
 
@@ -44,13 +49,78 @@ internal class BleConnectionFacade(
     private val idlePhases = setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED, ConnectionPhase.FAILED)
     private var wifiLink: ConnectionTransport? = null
     private var wifiControl: ConnectionTransport? = null
+    private var wifiReady = false
     private var serverControl: TlsControlLink? = null
     private val revoking = mutableSetOf<UUID>()
+    private var foreground = true
     val usingWifiDirect get() = wifiLink != null
 
     private var wifiTarget: UUID? = null
     private var wifiManual = true
     var expectedIncomingPeer: UUID? = null
+    var prepareIncomingWifiSwitch: (UUID) -> Boolean = { false }
+    var enableIncomingWifiSwitch: (UUID) -> Boolean = { false }
+    var wifiSwitchFailed: (UUID, String) -> Unit = { _, _ -> }
+    var wifiSwitchTrace: (String) -> Unit = {}
+
+    private class WifiSwitch(val peer: UUID, val ticket: UUID, val outgoing: Boolean) {
+        val response = CompletableDeferred<Boolean>()
+        var prepared = false
+        var deadline: Job? = null
+        var link: ConnectionTransport? = null
+    }
+
+    private var wifiSwitch: WifiSwitch? = null
+    val switchingWifi get() = wifiSwitch != null
+
+    suspend fun prepareWifiSwitch(peer: UUID): Boolean {
+        if (!foreground || wifiSwitch != null) return false
+        val change = WifiSwitch(peer, UUID.randomUUID(), outgoing = true)
+        reserveWifiSwitch(change)
+        wifiSwitchTrace("Preparing replacement over authenticated BLE")
+        var prepared = false
+        try {
+            prepared = coordinator.prepareWifiSwitch(peer, change.ticket) &&
+                withTimeoutOrNull(8_000) { change.response.await() } == true && wifiSwitch === change
+            return prepared
+        } finally {
+            if (!prepared) finishWifiSwitch(change, "Peer did not prepare Wi-Fi Direct. Keep discovery open on both devices and retry.")
+        }
+    }
+
+    fun cancelWifiSwitch(reason: String) {
+        wifiSwitch?.let { finishWifiSwitch(it, reason) }
+    }
+
+    private fun reserveWifiSwitch(change: WifiSwitch) {
+        wifiSwitch = change
+        change.deadline = scope.launch {
+            delay(45_000)
+            val reason = "Wi-Fi Direct switch timed out. Messages remain queued."
+            if (wifiSwitch === change) {
+                if (change.link === wifiLink && change.link != null) coordinator.failed(reason)
+                finishWifiSwitch(change, reason)
+            }
+        }
+    }
+
+    private fun finishWifiSwitch(change: WifiSwitch, error: String? = null) {
+        if (wifiSwitch !== change) return
+        wifiSwitch = null
+        change.deadline?.cancel()
+        change.response.complete(false)
+        wifiSwitchTrace(if (error == null) "Released switch reservation" else "Switch failed: $error")
+        if (error != null && foreground) wifiSwitchFailed(change.peer, error)
+    }
+
+    fun setForeground(active: Boolean) {
+        if (foreground == active) return
+        foreground = active
+        if (!active) wifiSwitch?.let { finishWifiSwitch(it) }
+        if (!active && (state.value.phase !in idlePhases || state.value.finishing)) {
+            unavailable("Connection ended because Nodal left the foreground")
+        }
+    }
 
     fun requestWifi(target: UUID?, manual: Boolean = true, request: () -> Unit) {
         wifiTarget = target
@@ -61,19 +131,37 @@ internal class BleConnectionFacade(
     val wifiListener = object : WifiDirectRadio.Listener {
         override fun reserve(link: ConnectionTransport) = reserve(link, false)
 
-        override fun reserve(link: ConnectionTransport, outgoing: Boolean): Boolean {
-            if (state.value.phase !in idlePhases || state.value.finishing) return false
+        override fun reserve(link: ConnectionTransport, outgoing: Boolean) = reserve(link, outgoing, null)
+
+        override fun reservePrepared(link: ConnectionTransport, ticket: UUID) = reserve(link, false, ticket)
+
+        private fun reserve(link: ConnectionTransport, outgoing: Boolean, ticket: UUID?): Boolean {
+            if (!foreground || wifiLink != null) return false
+            val change = wifiSwitch
+            if (!outgoing && ticket != change?.ticket) return false
+            if (change != null && (change.outgoing != outgoing || !change.prepared ||
+                    outgoing && wifiTarget != change.peer)) return false
+            if (state.value.phase !in idlePhases || state.value.finishing) {
+                // The peer may still be waiting for Android's old BLE disconnect callback.
+                if (change == null || outgoing || !coordinator.releaseBleForWifiSwitch(change.peer)) return false
+                wifiSwitchTrace("Released receiving BLE owner before reserving Wi-Fi Direct")
+            }
             wifiLink = link
-            val target = wifiTarget ?: expectedIncomingPeer
-            val control = secureLink(link, outgoing, target, wifiManual) ?: link
+            wifiReady = false
+            change?.link = link
+            if (change != null) wifiSwitchTrace("Reserved Wi-Fi Direct replacement; outgoing=$outgoing")
+            val target = change?.peer ?: wifiTarget ?: expectedIncomingPeer
+            val control = secureLink(link, outgoing, target, wifiManual, change?.ticket) ?: link
             wifiControl = control
             coordinator.connecting(control, target, TransportKind.WIFI_DIRECT, secure = security != null)
             return true
         }
 
         override fun ready(link: ConnectionTransport, outgoing: Boolean) {
-            if (wifiLink !== link || state.value.phase != ConnectionPhase.CONNECTING) return
+            if (wifiLink !== link || wifiReady || state.value.phase != ConnectionPhase.CONNECTING) return
             val control = wifiControl ?: return
+            if (!coordinator.owns(control)) return
+            wifiReady = true
             if (control is TlsControlLink) { control.start(); return }
             coordinator.connected(control)
             if (outgoing) coordinator.requestConnection()
@@ -86,32 +174,43 @@ internal class BleConnectionFacade(
         override fun ended(link: ConnectionTransport, reason: String) {
             if (wifiLink !== link) return
             wifiLink = null
+            wifiReady = false
             val control = wifiControl
             wifiControl = null
+            wifiSwitch?.takeIf { it.link === link }?.let { finishWifiSwitch(it, reason) }
             if (control == null || !coordinator.owns(control)) return
             if (state.value.finishing) coordinator.disconnected()
             else if (state.value.phase !in idlePhases) coordinator.failed(reason)
         }
+
+        override fun discoveryEnded(reason: String, ticket: UUID?) {
+            wifiSwitch?.takeIf { !it.outgoing && it.link == null && it.ticket == ticket }?.let { finishWifiSwitch(it, reason) }
+        }
     }
 
-    private fun secureLink(wire: ConnectionTransport, outgoing: Boolean, target: UUID?, manual: Boolean): TlsControlLink? {
+    private fun secureLink(wire: ConnectionTransport, outgoing: Boolean, target: UUID?, manual: Boolean,
+        replacementTicket: UUID? = null): TlsControlLink? {
         val config = security ?: return null
         val localId = localIdentity()?.deviceId
         lateinit var secure: TlsControlLink
         secure = TlsControlLink(scope, wire, { config.context(checkNotNull(localId)) }, outgoing,
             authenticated = { peer ->
                 if (coordinator.owns(secure)) {
-                    val verified = SessionTrust(peer.id, peer.fingerprint, config.trust.read(peer.id), config.trust)
+                    val verified = SessionTrust(peer.id, peer.fingerprint, config.trust.read(peer.id), config.trust,
+                        peer.contactsProtocol, peer.wifiHandoffProtocol)
                     if (coordinator.owns(secure)) {
                         when {
-                            peer.id in revoking || verified.keyConflict || localId == peer.id ||
+                            peer.id in revoking || coordinator.contactRemovalPending(peer.id) || verified.keyConflict || localId == peer.id ||
                                 (target != null && target != peer.id) ->
                                 coordinator.failed("Peer identity or trusted key does not match. Review contact trust before retrying.")
-                            outgoing && !manual && !verified.trusted ->
+                            outgoing && !manual && (!verified.trusted || !verified.contactsProtocol) ->
                                 coordinator.failed("This peer needs fresh approval. Select the endpoint to request it.")
+                            replacementTicket != null && (!verified.trusted || !verified.wifiHandoffProtocol ||
+                                wifiSwitch?.ticket != replacementTicket) ->
+                                coordinator.failed("Wi-Fi Direct replacement could not authenticate the prepared contact")
                             else -> {
-                                coordinator.connected(secure, verified = verified)
-                                if (outgoing) coordinator.requestConnection()
+                                coordinator.connected(secure, verified = verified, replacementTicket = replacementTicket)
+                                if (outgoing) coordinator.requestConnection(automatic = !manual)
                             }
                         }
                     }
@@ -134,19 +233,54 @@ internal class BleConnectionFacade(
         val store = security?.trust ?: return
         if (!revoking.add(peer)) return
         try {
-            if (coordinator.matchesAuthenticatedPeer(peer) || state.value.authentication ==
-                com.nodal.app.domain.connection.SessionAuthentication.AUTHENTICATING) {
-                coordinator.failed("Contact trust revoked locally")
-            }
-            store.revoke(peer)
+            coordinator.removeContact(peer) { store.revoke(peer) }
+            wifiSwitch?.takeIf { it.peer == peer }?.let { finishWifiSwitch(it, "Wi-Fi Direct switch cancelled because trust was revoked") }
         } finally {
             revoking.remove(peer)
         }
     }
 
     init {
+        coordinator.onWifiPrepare = { peer, ticket ->
+            val current = wifiSwitch
+            if (current != null) !current.outgoing && current.peer == peer && current.ticket == ticket
+            else if (!foreground || peer in revoking || !prepareIncomingWifiSwitch(ticket)) false
+            else {
+                reserveWifiSwitch(WifiSwitch(peer, ticket, outgoing = false))
+                wifiSwitchTrace("Peer switch preparation accepted")
+                true
+            }
+        }
+        coordinator.onWifiPrepared = { ticket, accepted ->
+            val change = wifiSwitch?.takeIf { it.outgoing && it.ticket == ticket }
+            if (change != null && !change.response.isCompleted) {
+                change.prepared = accepted && coordinator.releaseBleForWifiSwitch(change.peer)
+                if (change.prepared) wifiSwitchTrace("Peer ready; releasing outgoing BLE owner before forming group")
+                change.response.complete(change.prepared)
+            }
+        }
+        coordinator.onWifiReadySent = ::enablePreparedWifi
+        coordinator.onWifiReplacementApproved = { ticket ->
+            wifiSwitch?.takeIf { it.link != null && it.link === wifiLink && it.ticket == ticket }?.let { change ->
+                (change.link as? WifiDirectReplacementLink)?.confirmReplacement(ticket)
+                wifiSwitchTrace("Wi-Fi Direct replacement authenticated and approved")
+                finishWifiSwitch(change)
+            }
+        }
+        scope.launch { state.collect { current ->
+            // The sender can close BLE after reading the ACK but before the peripheral reports the final write.
+            if (current.transport == null) wifiSwitch?.takeIf { !it.outgoing && !it.prepared }?.let { enablePreparedWifi(it.ticket) }
+        } }
         scope.launch { server.inboundFrames.collect { inbound ->
+            if (!foreground) {
+                server.disconnectPeer(inbound.peer)
+                return@collect
+            }
             if (usingWifiDirect) return@collect
+            if (switchingWifi && inbound.peer != serverPeer) {
+                server.disconnectPeer(inbound.peer)
+                return@collect
+            }
             val phase = state.value.phase
             if (security != null) {
                 if (inbound.peer == serverPeer) {
@@ -189,6 +323,12 @@ internal class BleConnectionFacade(
         } }
     }
 
+    private fun enablePreparedWifi(ticket: UUID) {
+        val change = wifiSwitch?.takeIf { !it.outgoing && !it.prepared && it.ticket == ticket } ?: return
+        change.prepared = true
+        if (!enableIncomingWifiSwitch(ticket)) finishWifiSwitch(change, "Wi-Fi Direct discovery ended before the replacement could start")
+    }
+
     private fun rejectCollision(peer: String, request: ConnectionControlProtocol.Frame) {
         if (collisionPending) return
         collisionPending = true
@@ -209,6 +349,7 @@ internal class BleConnectionFacade(
     }
 
     fun requestConnection(token: Long, target: UUID? = null, manual: Boolean = true) {
+        if (!foreground || switchingWifi) return
         if (state.value.phase !in idlePhases || state.value.finishing) return
         val current = generation.incrementAndGet()
         serverPeer = null

@@ -2,7 +2,11 @@ package com.nodal.app.domain.connection
 
 import com.nodal.app.domain.model.DeviceIdentity
 import com.nodal.app.domain.messaging.MessageEnvelope
+import com.nodal.app.domain.usecase.UsernameValidation
+import com.nodal.app.domain.usecase.UsernameValidator
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.nio.charset.CharacterCodingException
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -38,10 +42,33 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     private var localReady = false
     private var remoteReady = false
     private var authentication = SessionAuthentication.NONE
+    private var binding: PeerTrust? = null
+    private var profileSent = 0L
+    private var profileReceived = 0L
+    private var profileWrite: Job? = null
+    private val remoteRemovals = mutableSetOf<UUID>()
+    private val usernameValidator = UsernameValidator()
+    private var wifiTicket: UUID? = null
 
     private fun publish(next: ConnectionState) { mutable.value = next.copy(transport = kind, authentication = authentication) }
 
     var onMessage: (UUID, MessageEnvelope) -> Unit = { _, _ -> }
+    var onWifiPrepare: (UUID, UUID) -> Boolean = { _, _ -> false }
+    var onWifiPrepared: (UUID, Boolean) -> Unit = { _, _ -> }
+    var onWifiReadySent: (UUID) -> Unit = {}
+    var onWifiReplacementApproved: (UUID) -> Unit = {}
+
+    private fun activeWifiSwitchPeer(): UUID? = trust?.takeIf { it.wifiHandoffProtocol }?.peer
+        ?.takeIf { kind == TransportKind.BLE && state.value.messagingSession != null && !state.value.finishing }
+
+    fun prepareWifiSwitch(peer: UUID, ticket: UUID): Boolean = activeWifiSwitchPeer() == peer &&
+        send(ConnectionControlProtocol.Type.WIFI_PREPARE, ticket.toPayload())
+
+    fun releaseBleForWifiSwitch(peer: UUID): Boolean {
+        if (activeWifiSwitchPeer() != peer) return false
+        close(ConnectionPhase.DISCONNECTED)
+        return true
+    }
 
     fun transmitMessage(expected: UUID, envelope: MessageEnvelope, completed: (Boolean) -> Unit): Boolean {
         val s = state.value
@@ -63,7 +90,8 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         armTimeout()
     }
 
-    fun connected(link: ConnectionTransport, transportKind: TransportKind? = null, target: UUID? = null, verified: SessionTrust? = null) {
+    fun connected(link: ConnectionTransport, transportKind: TransportKind? = null, target: UUID? = null,
+        verified: SessionTrust? = null, replacementTicket: UUID? = null) {
         if (transport != null && transport !== link) { link.close(); return }
         if (authentication == SessionAuthentication.AUTHENTICATING && verified == null) return fail("Authentication is required")
         transport = link
@@ -75,15 +103,23 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
             trust = verified
             authentication = if (verified.trusted) SessionAuthentication.TRUSTED_KEY else SessionAuthentication.FIRST_CONTACT
         }
+        wifiTicket = replacementTicket
         publish(ConnectionState(ConnectionPhase.PREPARING))
         armTimeout()
     }
-    fun requestConnection() {
+    fun requestConnection(automatic: Boolean = false) {
         val identity = local() ?: return fail("Local identity unavailable")
         if (state.value.phase != ConnectionPhase.PREPARING || transport == null) return
         session = UUID.randomUUID(); request = UUID.randomUUID().leastSignificantBits
-        val payload = identity.username.toByteArray(StandardCharsets.UTF_8)
-        if (payload.size !in 1..128 || !send(ConnectionControlProtocol.Type.REQUEST, payload)) return fail("Could not send connection request")
+        val name = identity.username.toByteArray(StandardCharsets.UTF_8)
+        val ticket = wifiTicket
+        val type = when {
+            ticket != null -> ConnectionControlProtocol.Type.WIFI_REPLACEMENT
+            automatic -> ConnectionControlProtocol.Type.TRUSTED_REQUEST
+            else -> ConnectionControlProtocol.Type.REQUEST
+        }
+        val payload = ticket?.toPayload() ?: if (automatic) byteArrayOf() else name
+        if (name.size !in 1..128 || !send(type, payload)) return fail("Could not send connection request")
         publish(ConnectionState(ConnectionPhase.OUTGOING_PENDING))
         armTimeout()
     }
@@ -121,8 +157,8 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         }
     }
 
-    private fun terminate(type: ConnectionControlProtocol.Type, outcome: ConnectionPhase) {
-        if (state.value.finishing) return
+    private fun terminate(type: ConnectionControlProtocol.Type, outcome: ConnectionPhase, alreadyFinishing: Boolean = false) {
+        if (state.value.finishing && !alreadyFinishing) return
         val link = transport ?: return
         val id = session ?: return
         timeout?.cancel()
@@ -145,6 +181,34 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     }
     fun owns(link: ConnectionTransport): Boolean = transport === link
     fun matchesAuthenticatedPeer(peer: UUID): Boolean = trust?.peer == peer
+    fun contactRemovalPending(peer: UUID): Boolean = peer in remoteRemovals
+
+    fun syncProfile() {
+        if (state.value.messagingSession == null || trust?.contactsProtocol != true) return
+        val name = local()?.username?.encodeToByteArray() ?: return
+        if (name.size !in 1..128) return
+        val payload = ByteBuffer.allocate(9 + name.size).put(1).putLong(++profileSent).put(name).array()
+        if (!send(ConnectionControlProtocol.Type.PROFILE, payload)) fail("Could not synchronize the profile")
+    }
+
+    suspend fun removeContact(peer: UUID, revoke: suspend () -> Unit) {
+        val link = transport?.takeIf { matchesAuthenticatedPeer(peer) && state.value.messagingSession != null }
+        if (link != null) {
+            profileWrite?.cancel()
+            publish(ConnectionState(ConnectionPhase.DISCONNECTING, finishing = true))
+        } else if (matchesAuthenticatedPeer(peer) || authentication == SessionAuthentication.AUTHENTICATING) {
+            fail("Contact trust revoked locally")
+        }
+        try { revoke() }
+        catch (e: Exception) {
+            if (link != null && owns(link)) fail("Could not save the contact change")
+            throw e
+        }
+        if (link != null && owns(link)) {
+            if (trust?.contactsProtocol == true) terminate(ConnectionControlProtocol.Type.CONTACT_REMOVED, ConnectionPhase.DISCONNECTED, alreadyFinishing = true)
+            else close(ConnectionPhase.DISCONNECTED)
+        }
+    }
 
     fun failed(reason: String) { fail(reason) }
     fun received(raw: ByteArray) {
@@ -152,7 +216,8 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         val frame = ConnectionControlProtocol.decode(raw) ?: return fail("Invalid control frame")
         if (session != null && (frame.sessionId != session || frame.requestId != request)) return
         when (frame.type) {
-            ConnectionControlProtocol.Type.REQUEST -> incoming(frame)
+            ConnectionControlProtocol.Type.REQUEST, ConnectionControlProtocol.Type.TRUSTED_REQUEST,
+            ConnectionControlProtocol.Type.WIFI_REPLACEMENT -> incoming(frame)
             ConnectionControlProtocol.Type.ACCEPT -> if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) { timeout?.cancel(); publish(ConnectionState(ConnectionPhase.EXCHANGING_IDENTITY)); sendIdentity(); armTimeout() }
             ConnectionControlProtocol.Type.REJECT -> if (state.value.phase == ConnectionPhase.OUTGOING_PENDING) receiveTerminal(ConnectionPhase.REJECTED)
             ConnectionControlProtocol.Type.IDENTITY -> identity(frame)
@@ -164,6 +229,28 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
                 finishSecureApproval()
             }
             ConnectionControlProtocol.Type.TLS -> fail("Unexpected TLS carrier")
+            ConnectionControlProtocol.Type.PROFILE -> receiveProfile(frame)
+            ConnectionControlProtocol.Type.CONTACT_REMOVED -> receiveRemoval(frame)
+            ConnectionControlProtocol.Type.WIFI_PREPARE -> {
+                val peer = activeWifiSwitchPeer() ?: return
+                val ticket = frame.payload.readTicket() ?: return fail("Invalid Wi-Fi Direct switch request")
+                val accepted = onWifiPrepare(peer, ticket)
+                val link = transport ?: return
+                val id = session ?: return
+                val payload = ticket.toPayload() + if (accepted) 1.toByte() else 0.toByte()
+                val reply = ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(
+                    ConnectionControlProtocol.Type.WIFI_PREPARED, id, request, payload))
+                if (!link.sendTerminal(reply) { sent ->
+                        if (sent && accepted) onWifiReadySent(ticket)
+                        else if (!sent && owns(link)) fail("Could not confirm readiness for Wi-Fi Direct")
+                    } && owns(link)) fail("Could not confirm readiness for Wi-Fi Direct")
+            }
+            ConnectionControlProtocol.Type.WIFI_PREPARED -> {
+                if (activeWifiSwitchPeer() == null) return
+                if (frame.payload.size != 17 || frame.payload.last().toInt() !in 0..1) return fail("Invalid Wi-Fi Direct readiness response")
+                val ticket = checkNotNull(frame.payload.copyOf(16).readTicket())
+                onWifiPrepared(ticket, frame.payload.last() == 1.toByte())
+            }
             ConnectionControlProtocol.Type.TEXT_MESSAGE, ConnectionControlProtocol.Type.DELIVERY_ACK -> {
                 val s = state.value
                 if (s.phase != ConnectionPhase.APPROVED || s.messagingSession != frame.sessionId) return
@@ -172,6 +259,49 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
             }
             ConnectionControlProtocol.Type.CANCEL -> if (state.value.phase in setOf(ConnectionPhase.INCOMING_PENDING, ConnectionPhase.EXCHANGING_IDENTITY)) receiveTerminal(ConnectionPhase.DISCONNECTED)
             ConnectionControlProtocol.Type.DISCONNECT -> if (state.value.phase == ConnectionPhase.APPROVED) receiveTerminal(ConnectionPhase.DISCONNECTED)
+        }
+    }
+
+    private fun receiveProfile(frame: ConnectionControlProtocol.Frame) {
+        val link = transport ?: return
+        val verified = trust?.takeIf { it.contactsProtocol && state.value.messagingSession == frame.sessionId } ?: return
+        val current = binding ?: return
+        val bytes = frame.payload
+        if (bytes.size !in 10..137 || bytes[0] != 1.toByte()) return fail("Invalid profile update")
+        val sequence = ByteBuffer.wrap(bytes, 1, 8).long
+        if (sequence <= profileReceived) return
+        val name = try { bytes.decodeToString(startIndex = 9, throwOnInvalidSequence = true) }
+            catch (_: CharacterCodingException) { return fail("Invalid profile encoding") }
+        val valid = usernameValidator.validate(name) as? UsernameValidation.Valid ?: return fail("Invalid display name")
+        profileReceived = sequence
+        profileWrite?.cancel()
+        profileWrite = scope.launch {
+            val saved = try { verified.store.updateProfile(verified.peer, current.revision, valid.value) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { false }
+            if (owns(link) && state.value.messagingSession == frame.sessionId && profileReceived == sequence) {
+                if (!saved) fail("Contact profile could not be saved")
+                else publish(state.value.copy(peer = PeerIdentity(verified.peer, valid.value)))
+            }
+        }
+    }
+
+    private fun receiveRemoval(frame: ConnectionControlProtocol.Frame) {
+        val link = transport ?: return
+        val verified = trust?.takeIf { it.contactsProtocol && state.value.messagingSession == frame.sessionId } ?: return
+        val current = binding ?: return
+        if (frame.payload.isNotEmpty()) return fail("Invalid contact removal")
+        if (!remoteRemovals.add(verified.peer)) return
+        profileWrite?.cancel()
+        publish(ConnectionState(ConnectionPhase.DISCONNECTING, finishing = true))
+        scope.launch {
+            val saved = try { verified.store.revokeCurrent(verified.peer, current.revision) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { false }
+                finally { remoteRemovals.remove(verified.peer) }
+            if (owns(link)) {
+                if (saved) close(ConnectionPhase.DISCONNECTED) else fail("Could not save the contact removal")
+            }
         }
     }
     private fun receiveTerminal(outcome: ConnectionPhase) {
@@ -188,8 +318,24 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         }
     }
     private fun incoming(frame: ConnectionControlProtocol.Frame) {
-        if (state.value.phase != ConnectionPhase.PREPARING || frame.payload.size !in 1..128) return
-        val username = frame.payload.toString(StandardCharsets.UTF_8).trim()
+        if (state.value.phase != ConnectionPhase.PREPARING) return
+        val expectedTicket = wifiTicket
+        if (expectedTicket != null || frame.type == ConnectionControlProtocol.Type.WIFI_REPLACEMENT) {
+            if (expectedTicket == null || frame.type != ConnectionControlProtocol.Type.WIFI_REPLACEMENT ||
+                frame.payload.readTicket() != expectedTicket || trust?.let { it.trusted && it.wifiHandoffProtocol } != true) {
+                return fail("Wi-Fi Direct switch did not match the prepared connection")
+            }
+        }
+        val username = if (frame.type == ConnectionControlProtocol.Type.WIFI_REPLACEMENT) {
+            checkNotNull(trust?.previous).name
+        } else if (frame.type == ConnectionControlProtocol.Type.TRUSTED_REQUEST) {
+            if (frame.payload.isNotEmpty()) return fail("Invalid reconnect request")
+            trust?.takeIf { it.contactsProtocol && it.trusted }?.previous?.name ?: return fail("This contact needs fresh approval")
+        } else {
+            if (frame.payload.size !in 1..128) return
+            try { frame.payload.decodeToString(throwOnInvalidSequence = true).trim() }
+                catch (_: CharacterCodingException) { return fail("Invalid request encoding") }
+        }
         if (username.isBlank() || username.codePointCount(0, username.length) > 32) return fail("Invalid request")
         session = frame.sessionId; request = frame.requestId; publish(ConnectionState(ConnectionPhase.INCOMING_PENDING, requesterName = username)); armTimeout()
         if (trust?.trusted == true) accept()
@@ -201,13 +347,14 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     }
     private fun identity(frame: ConnectionControlProtocol.Frame) {
         if (state.value.phase != ConnectionPhase.EXCHANGING_IDENTITY) return
-        val values = frame.payload.toString(StandardCharsets.UTF_8).split('|', limit = 2)
+        val values = try { frame.payload.decodeToString(throwOnInvalidSequence = true).split('|', limit = 2) }
+            catch (_: CharacterCodingException) { return fail("Invalid identity encoding") }
         val id = values.getOrNull(0)?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: return fail("Invalid peer identity")
         if (trust?.let { it.peer != id } == true) return fail("Peer UUID does not match the authenticated certificate")
         if (expectedPeer != null && id != expectedPeer) return fail("This endpoint is a different peer. The original messages remain queued.")
-        val name = values.getOrNull(1)?.trim().orEmpty()
-        if (name.isBlank() || name.codePointCount(0, name.length) !in 2..32 || id == local()?.deviceId) return fail("Invalid peer identity")
-        val peer = PeerIdentity(id, name)
+        val name = usernameValidator.validate(values.getOrNull(1).orEmpty()) as? UsernameValidation.Valid
+        if (name == null || id == local()?.deviceId) return fail("Invalid peer identity")
+        val peer = PeerIdentity(id, name.value)
         if (trust != null && state.value.peer != null) return fail("Duplicate peer identity")
         mutable.value = mutable.value.copy(peer = peer)
         if (!send(ConnectionControlProtocol.Type.COMPLETE, byteArrayOf(if (trust == null) 1 else 2))) {
@@ -233,6 +380,13 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
             catch (_: Exception) { false }
             if (transport !== link || !canFinishSecureApproval()) return@launch
             if (!saved) return@launch fail("Trust changed or could not be saved. Try reconnecting.")
+            if (verified.contactsProtocol) {
+                binding = try { verified.store.read(peer.deviceId)?.takeIf { !it.revoked && it.fingerprint == verified.fingerprint } }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                if (!owns(link) || !canFinishSecureApproval()) return@launch
+                if (binding == null) return@launch fail("Contact trust could not be read")
+            }
             if (!send(ConnectionControlProtocol.Type.TRUST_READY)) return@launch fail("Could not confirm saved trust")
             localReady = true
             finishSecureApproval()
@@ -244,6 +398,8 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         timeout?.cancel()
         authentication = SessionAuthentication.AUTHENTICATED
         publish(state.value.copy(phase = ConnectionPhase.APPROVED, messagingSession = session))
+        wifiTicket?.let(onWifiReplacementApproved)
+        syncProfile()
     }
     private fun canFinishSecureApproval(): Boolean =
         !state.value.finishing && state.value.phase == ConnectionPhase.EXCHANGING_IDENTITY
@@ -253,11 +409,21 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     }
     private fun armTimeout() { timeout?.cancel(); timeout = scope.launch { delay(30_000); if (state.value.phase !in setOf(ConnectionPhase.APPROVED, ConnectionPhase.DISCONNECTED, ConnectionPhase.REJECTED)) fail("Connection request timed out") } }
     private fun fail(reason: String) { close(ConnectionPhase.FAILED, reason) }
+    private fun UUID.toPayload() = ByteBuffer.allocate(16).putLong(mostSignificantBits).putLong(leastSignificantBits).array()
+    private fun ByteArray.readTicket(): UUID? = takeIf { it.size == 16 }?.let { ByteBuffer.wrap(it) }
+        ?.let { UUID(it.long, it.long) }
+
     private fun close(phase: ConnectionPhase, error: String? = null) {
         timeout?.cancel()
         timeout = null
         savingTrust?.cancel()
         savingTrust = null
+        profileWrite?.cancel()
+        profileWrite = null
+        profileSent = 0
+        profileReceived = 0
+        binding = null
+        wifiTicket = null
         localReady = false
         remoteReady = false
         trust = null

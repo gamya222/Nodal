@@ -86,6 +86,17 @@ internal class AndroidDiscoveryRadio @Inject constructor(
     override fun scan(
         result: (ByteArray?, Int?) -> Unit,
         failure: (DiscoveryException) -> Unit,
+    ): AutoCloseable = scan(ScanSettings.SCAN_MODE_LOW_LATENCY, result, failure)
+
+    override fun scanForReconnect(
+        result: (ByteArray?, Int?) -> Unit,
+        failure: (DiscoveryException) -> Unit,
+    ): AutoCloseable = scan(ScanSettings.SCAN_MODE_BALANCED, result, failure)
+
+    private fun scan(
+        mode: Int,
+        result: (ByteArray?, Int?) -> Unit,
+        failure: (DiscoveryException) -> Unit,
     ): AutoCloseable = platformCall {
         val scanner = adapter?.bluetoothLeScanner ?: throw DiscoveryException(DiscoveryIssue.SCANNER_UNAVAILABLE)
         val callback = object : ScanCallback() {
@@ -101,7 +112,7 @@ internal class AndroidDiscoveryRadio @Inject constructor(
         }
         val filter = ScanFilter.Builder().setServiceUuid(uuid).build()
         val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setScanMode(mode)
             .setLegacy(true)
             .setReportDelay(0)
             .build()

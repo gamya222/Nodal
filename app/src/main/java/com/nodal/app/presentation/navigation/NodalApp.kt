@@ -1,31 +1,106 @@
 package com.nodal.app.presentation.navigation
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.rememberNavController
 import androidx.navigation.compose.composable
-import com.nodal.app.presentation.screens.identity.IdentityRoute
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.nodal.app.domain.connection.ConnectionPhase
+import com.nodal.app.presentation.identity.IdentityViewModel
 import com.nodal.app.presentation.screens.connectivity.ConnectivityRoute
-
+import com.nodal.app.presentation.screens.discovery.ChatScreen
+import com.nodal.app.presentation.screens.discovery.ContactDetails
+import com.nodal.app.presentation.screens.discovery.ConversationsScreen
 import com.nodal.app.presentation.screens.discovery.NearbyDevicesRoute
+import com.nodal.app.presentation.screens.discovery.NearbyDevicesViewModel
+import com.nodal.app.presentation.screens.identity.IdentityRoute
+import java.util.UUID
+import kotlinx.coroutines.flow.catch
 
-private const val NEARBY_ROUTE = "nearby"
-private const val INITIALIZATION_ROUTE = "initialization"
+private const val HOME = "conversations"
+private const val NEARBY = "nearby"
+private const val PROFILE = "profile"
+private const val CHAT = "chat"
+private const val DETAILS = "contact"
 const val CONNECTIVITY_ROUTE = "connectivity"
 
 @Composable
 fun NodalApp() {
-    val navController = rememberNavController()
-
-    NavHost(navController = navController, startDestination = INITIALIZATION_ROUTE) {
-        composable(INITIALIZATION_ROUTE) {
-            IdentityRoute(
-                onConnectivity = { navController.navigate(CONNECTIVITY_ROUTE) },
-                onNearby = { navController.navigate(NEARBY_ROUTE) { launchSingleTop = true } },
-            )
+    val nav = rememberNavController()
+    val identity: IdentityViewModel = hiltViewModel()
+    val foreground: NearbyDevicesViewModel = hiltViewModel()
+    val profile by identity.state.collectAsStateWithLifecycle()
+    val connection by foreground.connection.state.collectAsStateWithLifecycle()
+    val owner = LocalLifecycleOwner.current
+    val backStack by nav.currentBackStackEntryAsState()
+    DisposableEffect(owner, foreground) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> foreground.resume {}
+                Lifecycle.Event.ON_RESUME -> foreground.refresh()
+                Lifecycle.Event.ON_STOP -> foreground.leave()
+                else -> Unit
+            }
         }
-        composable(NEARBY_ROUTE) { NearbyDevicesRoute(onBack = { navController.popBackStack() }) }
-        composable(CONNECTIVITY_ROUTE) { ConnectivityRoute(onBack = { navController.popBackStack() }) }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer); foreground.leave() }
+    }
+
+    fun chat(peer: UUID) = nav.navigate("$CHAT/$peer") { launchSingleTop = true }
+
+    NavHost(nav, startDestination = HOME) {
+        composable(HOME) {
+            if (profile.identity == null) IdentityRoute(onBack = {}, viewModel = identity)
+            else ConversationsScreen(foreground, add = { nav.navigate(NEARBY) }, profile = { nav.navigate(PROFILE) },
+                settings = { nav.navigate(CONNECTIVITY_ROUTE) }, open = ::chat)
+        }
+        composable(PROFILE) { IdentityRoute(onBack = { nav.popBackStack() }, viewModel = identity) }
+        composable(NEARBY) {
+            NearbyDevicesRoute(onBack = { nav.popBackStack() }, openChat = { peer ->
+                nav.navigate("$CHAT/$peer") { popUpTo(NEARBY) { inclusive = true }; launchSingleTop = true }
+            }, viewModel = foreground)
+        }
+        composable(CONNECTIVITY_ROUTE) { ConnectivityRoute(onBack = { nav.popBackStack() }) }
+        listOf(CHAT, DETAILS).forEach { screen ->
+            composable("$screen/{peer}") { entry ->
+                val local = profile.identity?.deviceId?.toString().orEmpty()
+                val rows by remember(foreground, local) { foreground.messages.conversations(local).catch { emit(emptyList()) } }
+                    .collectAsStateWithLifecycle(initialValue = null)
+                val conversation = rows?.firstOrNull { it.peer == entry.arguments?.getString("peer") }
+                when {
+                    conversation == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        if (rows == null || connection.peer?.deviceId?.toString() == entry.arguments?.getString("peer")) CircularProgressIndicator()
+                        else Text("Conversation unavailable")
+                    }
+                    screen == CHAT -> ChatScreen(foreground, conversation, back = { nav.popBackStack() },
+                        details = { nav.navigate("$DETAILS/${conversation.peer}") })
+                    else -> ContactDetails(foreground, conversation, back = { nav.popBackStack() },
+                        chat = { if (!nav.popBackStack("$CHAT/${conversation.peer}", inclusive = false)) chat(UUID.fromString(conversation.peer)) })
+                }
+            }
+        }
+    }
+    if (backStack?.destination?.route != NEARBY && connection.phase == ConnectionPhase.INCOMING_PENDING && !connection.finishing) {
+        AlertDialog(onDismissRequest = foreground.connection::reject,
+            title = { Text("Incoming contact request") },
+            text = { Text("${connection.requesterName ?: "Nearby device"} wants to connect. Approve only if you recognize this request.") },
+            confirmButton = { TextButton(onClick = foreground.connection::accept) { Text("Accept") } },
+            dismissButton = { TextButton(onClick = foreground.connection::reject) { Text("Reject") } })
     }
 }
-

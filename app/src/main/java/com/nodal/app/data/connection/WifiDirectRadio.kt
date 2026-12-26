@@ -23,6 +23,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +37,40 @@ import javax.inject.Inject
 internal data class WifiDirectPeer(val id: Long, val label: String, val recoveryHint: Long? = null)
 internal fun <T> matchWifiDirectPeer(members: List<T>, requested: T?, visible: (T) -> Boolean): T? =
     members.singleOrNull()?.takeIf { if (requested == null) visible(it) else requested == it }
+
+/** One discovery run. A prepared group may give us a socket route before DNS-SD gives us a peer. */
+internal class WifiDirectGroupAdmission<T> {
+    data class Candidate<T>(val peer: T?, val ticket: UUID?)
+    var ticket: UUID? = null
+        private set
+    private var ready = false
+
+    fun prepare(ticket: UUID): Boolean {
+        if (this.ticket != null) return false
+        this.ticket = ticket
+        return true
+    }
+
+    fun acknowledge(ticket: UUID): Boolean {
+        if (this.ticket != ticket) return false
+        ready = true
+        return true
+    }
+
+    fun candidate(members: List<T>, selected: T?, owner: Boolean, visible: (T) -> Boolean): Candidate<T>? {
+        val prepared = ticket
+        if (prepared != null && !ready) return null
+        if (prepared == null || selected != null) {
+            return matchWifiDirectPeer(members, selected, visible)?.let { Candidate(it, null) }
+        }
+        if (members.size > 1 || (!owner && members.isEmpty())) return null
+        return Candidate(members.singleOrNull(), prepared)
+    }
+}
+
+internal interface WifiDirectReplacementLink : ConnectionTransport {
+    fun confirmReplacement(ticket: UUID)
+}
 
 internal data class WifiDirectState(
     val status: String = "Wi-Fi Direct is idle",
@@ -54,20 +89,29 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
     interface Listener {
         fun reserve(link: ConnectionTransport): Boolean
         fun reserve(link: ConnectionTransport, outgoing: Boolean): Boolean = reserve(link)
+        fun reservePrepared(link: ConnectionTransport, ticket: UUID): Boolean = false
         fun ready(link: ConnectionTransport, outgoing: Boolean)
         fun frame(link: ConnectionTransport, frame: ByteArray)
         fun ended(link: ConnectionTransport, reason: String)
+        fun discoveryEnded(reason: String, ticket: UUID?) = Unit
     }
     private data class Peer(val id: Long, val seen: Long)
     private data class Group(val name: String, val iface: String)
+    private class Route(val group: Group, val owner: Boolean, candidate: WifiDirectGroupAdmission.Candidate<String>) {
+        var peer = candidate.peer
+        val ticket = candidate.ticket
+        var owned = ticket == null
+        var opening = false
+        var started = false
+    }
     private class Run(val manager: WifiP2pManager, val scope: CoroutineScope, val listener: Listener, val recoveryHint: Long?) {
         lateinit var channel: WifiP2pManager.Channel
         var receiver: BroadcastReceiver? = null
         var deadline: Job? = null
         var availability: Job? = null
         var selection: String? = null
-        var ownedGroup: Group? = null
-        var groupPeer: String? = null
+        val admission = WifiDirectGroupAdmission<String>()
+        var route: Route? = null
         var link: Link? = null
         var baselineChecked = false
         var servicesCleared = false
@@ -76,32 +120,36 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
         val peers = linkedMapOf<String, Peer>()
         val txtHints = linkedMapOf<String, Long>()
     }
-    private inner class Link(val run: Run, val outgoing: Boolean) : ConnectionTransport {
+    private inner class Link(val run: Run, val outgoing: Boolean) : WifiDirectReplacementLink {
         val tcp = TcpControlLink(run.scope, outgoing,
             ready = {
-                if (current === run) {
+                if (current === run && run.link === this) {
                     mutable.value = WifiDirectState("Wi-Fi Direct TCP ready", active = true, connected = true)
                     run.listener.ready(this, outgoing)
                 }
             },
-            receive = { if (current === run) run.listener.frame(this, it) },
-            failure = { if (current === run) stop("Wi-Fi Direct TCP connection ended or the peer was incompatible") },
+            receive = { if (current === run && run.link === this) run.listener.frame(this, it) },
+            failure = { if (current === run && run.link === this) stop("Wi-Fi Direct TCP connection ended or the peer was incompatible") },
+            trace = ::trace,
         )
         override fun send(frame: ByteArray) = tcp.send(frame)
         override fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit) = tcp.sendTerminal(frame, finished)
         override fun close() { if (current === run) stop("Wi-Fi Direct connection closed") }
+        override fun confirmReplacement(ticket: UUID) {
+            if (current === run && run.link === this) run.route?.takeIf { it.ticket == ticket }?.owned = true
+        }
     }
     private var current: Run? = null
     private var cleaning = false
     private var nextPeer = 0L
     fun connectedDiscoveryHint(): Long? {
         val run = current ?: return null
-        return run.groupPeer?.let(run.txtHints::get)
+        return run.route?.peer?.let(run.txtHints::get)
     }
 
     fun connectedDiscoveryId(): Long? {
         val run = current ?: return null
-        return run.groupPeer?.let { run.peers[it]?.id }
+        return run.route?.peer?.let { run.peers[it]?.id }
     }
     private val mutable = MutableStateFlow(WifiDirectState())
     val state = mutable.asStateFlow()
@@ -115,6 +163,21 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
     }
 
     fun refresh() { unavailable()?.let { reason -> if (current != null) stop(reason) } }
+
+    fun prepareIncomingHandoff(ticket: UUID): Boolean {
+        val run = current ?: return false
+        if (!run.discovering || run.selection != null || run.link != null || run.route != null ||
+            !run.admission.prepare(ticket)) return false
+        trace("Discovery run armed for incoming replacement")
+        return true
+    }
+
+    fun enableIncomingHandoff(ticket: UUID): Boolean {
+        val run = current ?: return false
+        if (!run.admission.acknowledge(ticket)) return false
+        inspectGroup(run)
+        return current === run
+    }
 
     fun watchAvailability(changed: () -> Unit): AutoCloseable {
         val receiver = object : BroadcastReceiver() {
@@ -154,7 +217,7 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
                 delay(2_000)
                 if (current === run) {
                     refresh()
-                    if (run.baselineChecked && run.ownedGroup == null) inspectGroup(run)
+                    if (run.baselineChecked && run.route?.started != true) inspectGroup(run)
                 }
             }
         }
@@ -205,7 +268,7 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
                         val id = run.peers[device.deviceAddress]?.id ?: ++nextPeer
                         run.peers[device.deviceAddress] = Peer(id, now)
                         publishPeers(run)
-                        if (run.ownedGroup == null) inspectGroup(run)
+                        if (run.route == null) inspectGroup(run)
                     }
                 }
             }, { name, records, device ->
@@ -253,11 +316,14 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
 
     fun request(id: Long): Boolean {
         val run = current ?: return false
-        if (!run.discovering || run.selection != null || run.link != null) return false
+        if (!run.discovering || run.selection != null || run.link != null || run.admission.ticket != null) return false
         val peer = run.peers.entries.firstOrNull { it.value.id == id &&
             SystemClock.elapsedRealtime() - it.value.seen < DISCOVERY_MS }?.key ?: return false
         run.selection = peer
-        if (!reserve(run, true)) return false
+        if (!reserve(run, true)) {
+            stop("Another Nodal connection is active")
+            return false
+        }
         mutable.value = WifiDirectState("Waiting for Wi-Fi Direct group formation…", active = true)
         try {
             val config = peerConfig(peer)
@@ -283,12 +349,10 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
         }
     }
 
-    private fun reserve(run: Run, outgoing: Boolean): Boolean {
+    private fun reserve(run: Run, outgoing: Boolean, ticket: UUID? = null): Boolean {
         val link = Link(run, outgoing)
-        if (!run.listener.reserve(link, outgoing)) {
-            stop("Another Nodal connection is active")
-            return false
-        }
+        val accepted = if (ticket == null) run.listener.reserve(link, outgoing) else run.listener.reservePrepared(link, ticket)
+        if (!accepted || current !== run) return false
         run.deadline?.cancel()
         run.link = link
         return true
@@ -310,44 +374,67 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
 
     private fun handleGroup(run: Run, group: WifiP2pGroup?) {
         if (group == null) {
-            if (run.ownedGroup != null) stop("Wi-Fi Direct group disconnected")
+            if (run.route?.started == true) stop("Wi-Fi Direct group disconnected")
             return
         }
-        val key = Group(group.networkName, group.getInterface())
-        val addresses = if (group.isGroupOwner) group.clientList.map { it.deviceAddress }
-            else listOf(group.owner.deviceAddress)
-        if (run.ownedGroup != null) {
-            if (key != run.ownedGroup || run.groupPeer !in addresses) stop("Wi-Fi Direct peer left the group")
+        val iface = group.getInterface()?.takeIf { it.isNotBlank() } ?: return
+        val name = group.networkName?.takeIf { it.isNotBlank() } ?: return
+        val key = Group(name, iface)
+        val addresses = members(group)
+        val route = run.route ?: run {
+            val candidate = run.admission.candidate(addresses, run.selection, group.isGroupOwner) { address ->
+                run.peers[address]?.let { SystemClock.elapsedRealtime() - it.seen < DISCOVERY_MS } == true
+            } ?: return
+            if (run.link == null && !reserve(run, false, candidate.ticket)) return
+            trace("Accepted group route; owner=${group.isGroupOwner}; prepared=${candidate.ticket != null}; members=${addresses.size}")
+            Route(key, group.isGroupOwner, candidate).also { run.route = it }
+        }
+        val unexpectedMember = addresses.size > 1 || (addresses.isNotEmpty() && route.peer != null && route.peer !in addresses)
+        if (route.group != key || route.owner != group.isGroupOwner || unexpectedMember ||
+            (route.started && route.peer != null && addresses.isEmpty())) {
+            stop("Wi-Fi Direct peer left or the group changed")
             return
         }
-        val address = matchWifiDirectPeer(addresses, run.selection) { candidate ->
-            run.peers[candidate]?.let { SystemClock.elapsedRealtime() - it.seen < DISCOVERY_MS } == true
-        } ?: return
-        run.ownedGroup = key
-        run.groupPeer = address
-        if (run.link == null && !reserve(run, false)) return
+        if (route.peer == null) route.peer = addresses.singleOrNull()
+        if (route.opening || route.started) return
+        route.opening = true
         val link = checkNotNull(run.link)
         mutable.value = WifiDirectState("Wi-Fi Direct group formed. Opening TCP…", active = true)
         platform(run) {
             stopDiscovery(run)
             run.manager.requestConnectionInfo(run.channel) connectionInfo@{ info ->
-                if (current !== run || run.link !== link) return@connectionInfo
-                if (!info.groupFormed || info.isGroupOwner != group.isGroupOwner) {
+                if (current !== run || run.link !== link || run.route !== route) return@connectionInfo
+                if (!info.groupFormed || (!route.owner && info.groupOwnerAddress == null)) {
+                    route.opening = false
+                    return@connectionInfo
+                }
+                if (info.isGroupOwner != route.owner) {
                     stop("Wi-Fi Direct group information changed")
                     return@connectionInfo
                 }
                 run.scope.launch {
                     val local = withContext(Dispatchers.IO) {
-                        runCatching { NetworkInterface.getByName(key.iface)?.inetAddresses?.toList()
+                        runCatching { NetworkInterface.getByName(route.group.iface)?.inetAddresses?.toList()
                             ?.filterIsInstance<Inet4Address>()?.firstOrNull() }.getOrNull()
                     }
-                    if (current !== run) return@launch
-                    val remote: InetAddress? = if (info.isGroupOwner) local else info.groupOwnerAddress
-                    if (local == null || remote == null) stop("Wi-Fi Direct interface has no usable TCP address")
-                    else link.tcp.start(info.isGroupOwner, remote, local)
+                    if (current !== run || run.link !== link || run.route !== route) return@launch
+                    route.opening = false
+                    val remote: InetAddress? = if (route.owner) local else info.groupOwnerAddress
+                    if (local != null && remote != null) {
+                        route.started = true
+                        trace("Starting TCP on group interface; owner=${route.owner}")
+                        link.tcp.start(route.owner, remote, local)
+                    }
                 }
             }
         }
+    }
+
+    private fun members(group: WifiP2pGroup): List<String> = if (group.isGroupOwner) group.clientList.mapNotNull { it.deviceAddress }
+        else listOfNotNull(group.owner?.deviceAddress)
+
+    private fun trace(message: String) {
+        if (com.nodal.app.BuildConfig.DEBUG) android.util.Log.d("NodalWifiSwitch", message)
     }
 
     fun stop(reason: String = "Wi-Fi Direct stopped") {
@@ -360,7 +447,8 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
         mutable.value = WifiDirectState(reason)
         val manager = run.manager
         val channel = run.channel
-        val group = run.ownedGroup
+        val ownedRoute = run.route?.takeIf { it.owned }
+        val group = ownedRoute?.group
         stopDiscovery(run)
         var cleanupPending = true
         fun closeChannel() {
@@ -381,11 +469,13 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
                 if (group == null) manager.cancelConnect(channel, null)
                 manager.requestGroupInfo(channel) { actual ->
                     if (!cleanupPending) return@requestGroupInfo
-                    val matches = actual != null && if (group != null) {
-                        actual.networkName == group.name && actual.getInterface() == group.iface
+                    val matches = actual != null && if (ownedRoute != null && group != null) {
+                        val members = members(actual)
+                        actual.networkName == group.name && actual.getInterface() == group.iface &&
+                            ((actual.isGroupOwner && members.isEmpty()) ||
+                                (ownedRoute.peer != null && members.singleOrNull() == ownedRoute.peer))
                     } else {
-                        val members = if (actual.isGroupOwner) actual.clientList else listOf(actual.owner)
-                        matchWifiDirectPeer(members.map { it.deviceAddress }, run.selection) { false } != null
+                        matchWifiDirectPeer(members(actual), run.selection) { false } != null
                     }
                     if (matches) {
                         try {
@@ -399,7 +489,8 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
             } catch (_: SecurityException) { finish() }
             catch (_: RuntimeException) { finish() }
         }
-        run.link?.let { run.listener.ended(it, reason) }
+        val link = run.link
+        if (link != null) run.listener.ended(link, reason) else run.listener.discoveryEnded(reason, run.admission.ticket)
     }
 
     private fun stopDiscovery(run: Run) {

@@ -2,6 +2,7 @@ package com.nodal.app.domain.connection
 
 import com.nodal.app.domain.model.DeviceIdentity
 import java.time.Instant
+import java.nio.ByteBuffer
 import java.util.UUID
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
@@ -22,6 +23,50 @@ class ConnectionCoordinatorTest {
         override fun close() { closed = true }
     }
     private val identity = DeviceIdentity(UUID.randomUUID(), "Nodal", Instant.EPOCH)
+
+    @Test fun authenticatedProfileRejectsStaleSequenceAndPreviousSession() = runTest {
+        val peer = UUID.randomUUID()
+        val session = UUID.randomUUID()
+        val binding = PeerTrust(peer, "pin", "Peer", false, 0, 0, "revision")
+        val updates = mutableListOf<String>()
+        val store = object : PeerTrustStore {
+            override fun observe(peer: UUID) = flowOf(binding)
+            override suspend fun read(peer: UUID) = binding
+            override suspend fun approve(peer: UUID, fingerprint: String, name: String, previous: PeerTrust?) = true
+            override suspend fun revoke(peer: UUID) = Unit
+            override suspend fun updateProfile(peer: UUID, revision: String, name: String): Boolean {
+                assertEquals(binding.id, peer)
+                assertEquals(binding.revision, revision)
+                updates += name
+                return true
+            }
+        }
+        val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+        val link = Link()
+        coordinator.connecting(link, transportKind = TransportKind.BLE, secure = true)
+        coordinator.connected(link, verified = SessionTrust(peer, "pin", binding, store, contactsProtocol = true))
+        fun inject(type: ConnectionControlProtocol.Type, payload: ByteArray = byteArrayOf(), id: UUID = session) =
+            coordinator.received(ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(type, id, 1, payload)))
+        fun profile(seq: Long, name: String, id: UUID = session) {
+            val bytes = name.encodeToByteArray()
+            inject(ConnectionControlProtocol.Type.PROFILE, ByteBuffer.allocate(9 + bytes.size).put(1).putLong(seq).put(bytes).array(), id)
+        }
+        inject(ConnectionControlProtocol.Type.TRUSTED_REQUEST)
+        inject(ConnectionControlProtocol.Type.IDENTITY, "$peer|Peer".encodeToByteArray())
+        inject(ConnectionControlProtocol.Type.COMPLETE, byteArrayOf(2))
+        runCurrent()
+        profile(1, "Before approval")
+        assertTrue(updates.isEmpty())
+        inject(ConnectionControlProtocol.Type.TRUST_READY)
+        assertEquals(session, coordinator.state.value.messagingSession)
+        profile(3, "New Name")
+        runCurrent()
+        profile(2, "Older Name")
+        profile(4, "Wrong Session", UUID.randomUUID())
+        runCurrent()
+        assertEquals(listOf("New Name"), updates)
+        assertEquals(PeerIdentity(peer, "New Name"), coordinator.state.value.peer)
+    }
 
     @Test fun cancelledIncomingApprovalCannotCompleteWhileTrustWriteIsSuspended() = runTest {
         val peer = UUID.randomUUID()

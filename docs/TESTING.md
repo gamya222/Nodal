@@ -204,3 +204,70 @@ The original application ID still failed to update on the A059P with `INSTALL_FA
 | Secure Wi-Fi Direct messaging | PASS | Both phones displayed an approved Wi-Fi Direct connection and exchanged synthetic messages with delivery acknowledgements. The A059P's Room history confirmed receipt from the Oppo. |
 
 The two previously passing Oppo Keystore and Room instrumentation results were reused. The separate isolated A059P acceptance test passed once. The observed sessions used mutual TLS. Emoji was not exercised in this run. Wi-Fi, Bluetooth and mobile-data settings matched their starting values on both phones.
+
+## Phase 8 contacts, reconnection and profile updates
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests '*.TrustedReconnectScheduleTest' --tests '*.ConnectionCoordinatorTest' --tests '*.ConnectionControlProtocolTest' --tests '*.TlsControlLinkTest' --tests '*.BleConnectionFacadeTest' --tests '*.DataStorePeerTrustTest' --tests '*.DiscoverySessionTest' --tests '*.DiscoveryTokenProviderTest' --tests '*.TransportPolicyTest' --tests '*.NotificationQueueTest' :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+```
+
+The targeted JVM run reported **53 passed, 0 failed, 0 skipped**. It covered first-contact approval, changed-key rejection, separate bindings for colliding short IDs and duplicate names, negotiated compatibility with a legacy TLS peer, trusted reconnection, live and offline rename, stale profile updates, online and offline revocation, message gating, notification serialization, and bounded foreground discovery and cleanup. These tests use fake transport links with real JVM TLS handshakes where appropriate.
+
+Incremental debug and instrumentation APK assembly passed. Lint passed with **0 errors and 10 warnings**. A host SQLite check ran the production migration and queries against the exported version-1 schema and verified unchanged legacy rows and queued state, new unread counts and monotonic read markers. The Android Room execution is recorded below.
+
+### Physical acceptance checklist
+
+- Run `MessageMigrationTest` and open an in-place upgraded Phase 7 installation with the matching signer. Confirm existing identity, history, trust and queue data remain available.
+- Open Add Contact on both phones, verify first-time BLE approval and the transition to chat. Send text and emoji offline and verify persisted delivery acknowledgements.
+- Reopen the app and bring a trusted peer back into range. Verify bounded automatic BLE reconnection and exactly-once delivery of a queued message. Check Bluetooth loss and restoration, foreground exit and activity recreation. Use three devices to exercise scheduling between multiple saved contacts.
+- Rename a connected contact and confirm that the conversation list and open chat update. Repeat while the peer is offline and reconnect without sending a message.
+- Remove a contact while connected and confirm the peer also loses the relationship. Repeat while unreachable and confirm that queued messages remain blocked until fresh approval.
+- Verify explicit Wi-Fi Direct still works and that ordinary text does not automatically switch to it.
+
+### Phase 8 observed device results
+
+The A059P and Oppo CPH2363 both updated in place with `adb install -r` using `com.nodal.app.phase7acceptance`. Both real test databases moved from Room version 1 to 2. Each retained its one conversation and five existing message rows. The test compared the existing message rows, conversation keys and identity DataStore bytes before and after migration. The original application ID and its app data were outside the test.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Android Room migration regression | PASS | `MessageMigrationTest` reported `OK (1 test)` on the A059P. An initial test assertion expected a valid duplicate to return false. The DAO intentionally acknowledges an already persisted message again, and the corrected test verifies that the duplicate adds neither a row nor an unread message. |
+| Foreground BLE reconnection | PASS | After the upgrade, both retained contacts showed Online with no approval action. After restarting the A059P isolated app, both phones returned to the same BLE conversation without approval. |
+| Live rename and stable identity | PASS | Renaming the A059P kept its displayed Nodal ID. The new name appeared in the Oppo’s open chat header and conversation list. |
+| Offline rename, unread and queue recovery | PASS | The Oppo renamed and queued a message while the A059P app was stopped. After reconnect, the A059P showed the new name and one unread message. Room contained one received row on the A059P and one Delivered row on the Oppo for that message. |
+| Connected removal and fresh approval | PASS | The A059P displayed the removal confirmation and changed to Trust revoked. The Oppo displayed contact removal, and both retained the message history. A fresh BLE request produced an incoming approval prompt. Accept opened the existing chat on both phones. |
+| Explicit Wi-Fi Direct from idle | PASS | With BLE sessions released, both phones opened the existing conversation over Wi-Fi Direct. Room contained one Delivered row on the sender and one received row on the peer. |
+| Explicit switch from active BLE to Wi-Fi Direct | FAIL | On the observed attempt the A059P reported “Wi-Fi Direct group disconnected” and the Oppo reported “Another Nodal connection is active.” The later idle-start test succeeded. The cause of the active-switch failure remains unconfirmed. |
+| Offline removal and queue protection | PASS | The Oppo revoked trust while the A059P app was stopped. After the A059P reopened, its local contact remained offline and the new message remained Queued on the Oppo, with no received row on the A059P. Fresh approval restored the link. Room then showed one received row on the A059P and one Delivered row on the Oppo. |
+| Bluetooth loss and restoration | PASS | Disabling Bluetooth on the A059P made both open chats show Offline. Re-enabling Bluetooth restored the BLE connection on both phones without manual selection or approval. |
+
+The original test display names and radio settings were restored. A final comparison showed the original five messages, conversation keys and identity DataStore bytes unchanged on both phones. Three synthetic messages were added to each test history. Activity recreation, three-device scheduling, and physical emoji delivery were not exercised. The active BLE-to-Wi-Fi Direct switch failed in this run. The successful retest is recorded under [replacement reservation correction](#phase-8-replacement-reservation-correction). The original A059P installation remains outside the upgrade check because of its signing mismatch.
+
+### Phase 8 active BLE-to-Wi-Fi Direct stabilization
+
+The previous sequence waited only for the initiator's BLE release. A regression with a deliberately delayed Android disconnect callback showed that the receiver still owned BLE and refused Wi-Fi Direct. The corrected sequence prepares both phones over the approved BLE session. It releases the receiving BLE owner before Wi-Fi reservation when the callback is still pending. The replacement requires the pinned peer and the matching switch ID. A second regression verifies that a group failure releases the reservation for BLE recovery.
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests '*.TlsControlLinkTest' --tests '*.BleConnectionFacadeTest' --tests '*.ConnectionCoordinatorTest' --tests '*.ConnectionControlProtocolTest' --tests '*.WifiDirectGroupTest' --tests '*.TransportPolicyTest' --tests '*.TrustedReconnectScheduleTest' :app:assembleDebug :app:lintDebug
+```
+
+The targeted run reported **38 passed, 0 failed, 0 skipped**. Incremental debug and isolated APK assembly passed. Lint passed with **0 errors and 10 warnings**. Earlier Phase 8 Room and contact acceptance results were reused.
+
+Both isolated installs updated in place and established a trusted BLE session. Android's Wi-Fi Direct history identified a stale group from the preceding Nodal test. One controlled A059P Wi-Fi cycle released it. The Oppo later reappeared in ADB, and the two-phone verification proceeded.
+
+**Physical retest: FAIL.** In one explicit attempt, the Oppo accepted the authenticated preparation and the A059P released its BLE owner and reserved the replacement. Android formed a new group on both phones and reported a connected client on the Oppo. The Oppo queried group information while the group was active but produced no application-side Wi-Fi reservation. The A059P ended the TCP attempt, Android removed the group, and the Oppo's reservation expired. The record establishes failure before receiver-side application reservation. It does not establish whether the recipient's group information was incomplete or whether the discovered-peer match rejected it. The corrected application ownership path passed the delayed-disconnect regression. Both phones subsequently returned to the chat over BLE without another approval. No Wi-Fi test message was sent, and the original radio settings were confirmed. No second switch attempt was made.
+
+### Phase 8 replacement reservation correction
+
+The previous receiver path required one recently discovered DNS-SD peer even after accepting a prepared switch. It could return without reserving the replacement when discovery was one-sided or Android reported the group before supplying the client list. A deterministic regression reproduces those inputs. The historical device logs did not capture the exact group-info payload.
+
+Preparation still requires an approved foreground BLE session with the handoff capability and a live Wi-Fi Direct run with no selection or owner. An existing Android group at discovery startup remains a blocker. A late callback from another run or ticket, conflicting transport role, occupied replacement slot, unavailable radio, or a group with multiple peers cannot advance the prepared switch. Early group and connection information is reconsidered while the reservation remains bounded. TCP and TLS can then fail independently. The receiving app claims a provisional group only after the pinned peer proves the matching ticket and reaches approval. Failed attempts release the reservation for BLE recovery.
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests '*.TlsControlLinkTest' --tests '*.BleConnectionFacadeTest' --tests '*.ConnectionCoordinatorTest' --tests '*.ConnectionControlProtocolTest' --tests '*.WifiDirectGroupTest' --tests '*.TcpControlFramesTest' --tests '*.TrustedReconnectScheduleTest' :app:assembleDebug :app:lintDebug
+```
+
+The targeted run reported **42 passed, 0 failed, 0 skipped**. It covered early group delivery, a group owner with a delayed member list, delayed BLE acknowledgement, a skipped DNS-SD observation, blocked automatic BLE during the handoff, stale and duplicate callbacks, TCP-startup failure with BLE recovery, and authenticated replacement. Debug assembly and lint passed. Lint reported **0 errors and 10 warnings**. The previous Room, rename, and contact acceptance results were reused.
+
+**Physical retest: PASS.** Both isolated APKs updated in place. In one explicit switch from an active BLE chat, the Oppo accepted the prepared Wi-Fi Direct route as group owner while Android reported zero members. It released the old BLE owner, started TCP, and authenticated the matching replacement. The A059P joined as client. Both returned to the same chat over Wi-Fi Direct. Room recorded exactly one Delivered row on the A059P and one received row on the Oppo for the same test message. Normal disconnect returned both Android Wi-Fi Direct stacks to Idle. The original radio settings, identity DataStore bytes, conversation keys, and legacy history matched their baselines. No second attempt was made.
+
+Activity recreation, three-device scheduling, and physical emoji delivery remain separate unverified items. The original A059P app's upgrade remains unverified because of the signing mismatch. The successful reservation trace verifies the zero-member callback case on these phones. It does not establish that the earlier attempt supplied the same group-info payload.
