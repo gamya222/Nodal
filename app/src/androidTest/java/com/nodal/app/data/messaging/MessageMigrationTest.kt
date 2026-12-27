@@ -30,7 +30,7 @@ class MessageMigrationTest {
                 legacy.version = 1
             }
             val database = Room.databaseBuilder(context, MessageDatabase::class.java, filename)
-                .addMigrations(messageMigration1To2, messageMigration2To3).build()
+                .addMigrations(messageMigration1To2, messageMigration2To3, messageMigration3To4).build()
             try {
                 withTimeout(10_000) {
                     val dao = database.messages()
@@ -38,6 +38,10 @@ class MessageMigrationTest {
                     assertEquals(chat, before.conversation)
                     assertEquals(id.toString(), dao.next(chat.owner, chat.peer).first()?.id)
                     assertEquals("Queued before migration", before.preview)
+                    val preserved = checkNotNull(dao.find(chat.owner, id.toString()))
+                    assertNull(preserved.deletion)
+                    assertFalse(preserved.hidden)
+                    assertEquals("QUEUED", preserved.status)
                     assertTrue(before.pending)
                     assertEquals(0, before.unread)
                     val incoming = MessageEnvelope(UUID.randomUUID(), peer, owner, 3, "New 🌱")

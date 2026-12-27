@@ -2,6 +2,7 @@ package com.nodal.app.domain.connection
 
 import com.nodal.app.domain.model.DeviceIdentity
 import com.nodal.app.domain.messaging.MessageEnvelope
+import com.nodal.app.domain.messaging.DeletionFrame
 import com.nodal.app.domain.usecase.UsernameValidation
 import com.nodal.app.domain.usecase.UsernameValidator
 import java.nio.ByteBuffer
@@ -19,7 +20,8 @@ import kotlinx.coroutines.launch
 internal enum class ConnectionPhase { DISCONNECTED, CONNECTING, PREPARING, OUTGOING_PENDING, INCOMING_PENDING, EXCHANGING_IDENTITY, APPROVED, REJECTED, CANCELLING, DISCONNECTING, FAILED }
 internal data class PeerIdentity(val deviceId: UUID, val username: String)
 internal enum class SessionAuthentication { NONE, AUTHENTICATING, FIRST_CONTACT, TRUSTED_KEY, AUTHENTICATED }
-internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null, val finishing: Boolean = false, val messagingSession: UUID? = null, val transport: TransportKind? = null, val authentication: SessionAuthentication = SessionAuthentication.NONE)
+internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null, val finishing: Boolean = false, val messagingSession: UUID? = null, val transport: TransportKind? = null, val authentication: SessionAuthentication = SessionAuthentication.NONE,
+    val peerFingerprint: String? = null, val deletionSupported: Boolean = false)
 internal interface ConnectionTransport : AutoCloseable {
     fun send(frame: ByteArray): Boolean
     fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean =
@@ -50,7 +52,11 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     private val usernameValidator = UsernameValidator()
     private var wifiTicket: UUID? = null
 
-    private fun publish(next: ConnectionState) { mutable.value = next.copy(transport = kind, authentication = authentication) }
+    private fun publish(next: ConnectionState) {
+        val authenticated = trust?.takeIf { next.messagingSession != null && authentication == SessionAuthentication.AUTHENTICATED }
+        mutable.value = next.copy(transport = kind, authentication = authentication,
+            peerFingerprint = authenticated?.fingerprint, deletionSupported = authenticated?.deletionProtocol == true)
+    }
 
     var onMessage: (UUID, MessageEnvelope) -> Unit = { _, _ -> }
     var onWifiPrepare: (UUID, UUID) -> Boolean = { _, _ -> false }
@@ -74,7 +80,13 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         val s = state.value
         if (s.phase != ConnectionPhase.APPROVED || s.messagingSession != expected ||
             envelope.sender != local()?.deviceId || envelope.recipient != s.peer?.deviceId) return false
-        val type = if (envelope.text == null) ConnectionControlProtocol.Type.DELIVERY_ACK else ConnectionControlProtocol.Type.TEXT_MESSAGE
+        if (envelope.deletion != null && (!s.deletionSupported || s.finishing)) return false
+        val type = when (envelope.deletion) {
+            DeletionFrame.REQUEST -> ConnectionControlProtocol.Type.DELETE_MESSAGE
+            DeletionFrame.ACK -> ConnectionControlProtocol.Type.DELETE_ACK
+            DeletionFrame.REJECT -> ConnectionControlProtocol.Type.DELETE_REJECT
+            null -> if (envelope.text == null) ConnectionControlProtocol.Type.DELIVERY_ACK else ConnectionControlProtocol.Type.TEXT_MESSAGE
+        }
         val frame = ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(type, expected, request, envelope.encode()))
         return transport?.sendTerminal(frame) { success ->
             if (state.value.messagingSession == expected) completed(success)
@@ -251,10 +263,20 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
                 val ticket = checkNotNull(frame.payload.copyOf(16).readTicket())
                 onWifiPrepared(ticket, frame.payload.last() == 1.toByte())
             }
-            ConnectionControlProtocol.Type.TEXT_MESSAGE, ConnectionControlProtocol.Type.DELIVERY_ACK -> {
+            ConnectionControlProtocol.Type.TEXT_MESSAGE, ConnectionControlProtocol.Type.DELIVERY_ACK,
+            ConnectionControlProtocol.Type.DELETE_MESSAGE, ConnectionControlProtocol.Type.DELETE_ACK,
+            ConnectionControlProtocol.Type.DELETE_REJECT -> {
                 val s = state.value
                 if (s.phase != ConnectionPhase.APPROVED || s.messagingSession != frame.sessionId) return
-                val envelope = MessageEnvelope.decode(frame.payload, frame.type == ConnectionControlProtocol.Type.DELIVERY_ACK) ?: return
+                val deletion = when (frame.type) {
+                    ConnectionControlProtocol.Type.DELETE_MESSAGE -> DeletionFrame.REQUEST
+                    ConnectionControlProtocol.Type.DELETE_ACK -> DeletionFrame.ACK
+                    ConnectionControlProtocol.Type.DELETE_REJECT -> DeletionFrame.REJECT
+                    else -> null
+                }
+                if (deletion != null && (!s.deletionSupported || s.finishing)) return
+                val envelope = MessageEnvelope.decode(frame.payload,
+                    frame.type != ConnectionControlProtocol.Type.TEXT_MESSAGE, deletion) ?: return
                 if (envelope.sender == s.peer?.deviceId && envelope.recipient == local()?.deviceId) onMessage(frame.sessionId, envelope)
             }
             ConnectionControlProtocol.Type.CANCEL -> if (state.value.phase in setOf(ConnectionPhase.INCOMING_PENDING, ConnectionPhase.EXCHANGING_IDENTITY)) receiveTerminal(ConnectionPhase.DISCONNECTED)

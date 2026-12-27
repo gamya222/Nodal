@@ -113,7 +113,8 @@ internal class NearbyDevicesViewModel @Inject constructor(
         emit(emptyMap())
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     val delivery = DeliveryCoordinator(viewModelScope, messages, { localIdentity?.deviceId }, connection.state, connection::transmit,
-        onWriteTimeout = connection::messageWriteTimedOut)
+        onWriteTimeout = connection::messageWriteTimedOut,
+        trustedPin = { id -> peerTrust.read(id)?.takeUnless { it.revoked }?.fingerprint })
     init {
         connection.setForeground(false)
         connection.messagingReceiver(delivery::receive)

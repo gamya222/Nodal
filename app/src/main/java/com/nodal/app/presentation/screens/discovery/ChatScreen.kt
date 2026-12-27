@@ -1,6 +1,12 @@
 package com.nodal.app.presentation.screens.discovery
 
 import androidx.activity.compose.BackHandler
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.platform.LocalContext
+ import com.nodal.app.domain.messaging.SendTime
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -38,6 +44,51 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
     var error by remember { mutableStateOf<String?>(null) }
     val deliveryError by vm.delivery.error.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val boot = remember(context) {
+        runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT) }.getOrNull()
+    }
+    fun sendTime() = SendTime(System.currentTimeMillis(), SystemClock.elapsedRealtime(), boot)
+    var menu by rememberSaveable(conversation.peer) { mutableStateOf<String?>(null) }
+    var confirm by rememberSaveable(conversation.peer) { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            delay(2_500)
+            notice = null
+        }
+    }
+    var now by remember { mutableStateOf(sendTime()) }
+    LaunchedEffect(menu) {
+        while (menu != null) {
+            now = sendTime()
+            delay(250)
+        }
+    }
+    val trustedPin = contact?.takeUnless { it.revoked }?.fingerprint
+    fun delete(sender: String, id: String, everyone: Boolean) {
+        scope.launch {
+            try {
+                val ok = if (everyone) vm.delivery.deleteForEveryone(conversation.owner, conversation.peer, id, ::sendTime)
+                else vm.delivery.deleteForMe(conversation.owner, conversation.peer, sender, id)
+                error = if (ok) null else "This message can no longer be deleted with that action."
+                if (ok && !everyone) notice = "Message deleted for you."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                error = "Could not delete the message."
+            }
+        }
+    }
+    confirm?.let { id ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text("Delete for Everyone?") },
+            text = { Text("The recipient may already have seen or copied the message. Delivery of the deletion request can take time.") },
+            confirmButton = { TextButton(onClick = { confirm = null; delete(conversation.owner, id, true) }) { Text("Delete for Everyone") } },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
+        )
+    }
     LaunchedEffect(rows.firstOrNull()?.seq) {
         val through = rows.firstOrNull()?.seq ?: return@LaunchedEffect
         try { vm.messages.markRead(conversation.owner, conversation.peer, through) }
@@ -63,17 +114,38 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
             items(rows, key = { it.seq }) { row ->
                 val outgoing = row.sender == conversation.owner
                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start) {
-                    Surface(shape = MaterialTheme.shapes.medium, color = if (outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer) {
-                        Text(row.body, Modifier.padding(10.dp))
+                    Box {
+                        val key = "${row.sender}:${row.id}"
+                        val openActions = { now = sendTime(); menu = key }
+                        Surface(shape = MaterialTheme.shapes.medium,
+                            color = if (outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.combinedClickable(onClick = openActions,
+                                onLongClickLabel = "Message actions", onLongClick = openActions)) {
+                            Text(if (row.deletion == null) row.body else "Message deleted", Modifier.padding(10.dp))
+                        }
+                        MessageActionsMenu(
+                            expanded = menu == key,
+                            allowRemote = row.canDeleteForEveryone(now, trustedPin),
+                            dismiss = { menu = null },
+                            deleteLocally = { menu = null; delete(row.sender, row.id, false) },
+                            deleteRemotely = { menu = null; confirm = row.id },
+                        )
                     }
                     Text(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.stored)),
                         style = MaterialTheme.typography.labelSmall)
-                    if (outgoing) Text(when (row.status) {
-                        "DELIVERED" -> "Delivered"
-                        "SENDING" -> "Sending"
-                        "SENT" -> "Sent"
-                        "RETRY_REQUIRED" -> "Retry required"
-                        else -> "Queued"
+                    if (outgoing) Text(when (row.deletion) {
+                        "CONFIRMED" -> "Deletion confirmed"
+                        "CANCELED" -> "Canceled before sending"
+                        "UNCONFIRMED", "REJECTED" -> "Unable to confirm deletion"
+                        "PENDING" -> if (contact?.revoked == true || contact?.fingerprint != row.peerPin ||
+                            (online && !connection.deletionSupported)) "Unable to confirm deletion" else "Deletion pending"
+                        else -> when (row.status) {
+                            "DELIVERED" -> "Delivered"
+                            "SENDING" -> "Sending"
+                            "SENT" -> "Sent"
+                            "RETRY_REQUIRED" -> "Retry required"
+                            else -> "Queued"
+                        }
                     }, style = MaterialTheme.typography.labelMedium)
                     if (row.status == "RETRY_REQUIRED") TextButton(onClick = {
                         scope.launch { try { vm.messages.transition(row.seq, "RETRY_REQUIRED", "QUEUED") }
@@ -84,6 +156,7 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
             }
             if (rows.size == limit) item { TextButton(onClick = { limit += 50 }) { Text("Older messages") } }
         }
+        notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         (error ?: deliveryError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         val bytes = draft.encodeToByteArray().size
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -94,8 +167,9 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
                 if (!saving && MessageEnvelope.valid(draft)) {
                     saving = true
                     val body = draft
+                    val time = sendTime()
                     scope.launch {
-                        try { vm.messages.enqueue(conversation.owner, conversation.peer, body); draft = ""; error = null }
+                        try { vm.messages.enqueue(conversation.owner, conversation.peer, body, time); draft = ""; error = null }
                         catch (e: CancellationException) { throw e }
                         catch (_: Exception) { error = "Could not save message. Try again." }
                         finally { saving = false }
@@ -103,5 +177,19 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
                 }
             }, enabled = !saving && MessageEnvelope.valid(draft)) { Text("Send") }
         }
+    }
+}
+
+@Composable
+internal fun MessageActionsMenu(
+    expanded: Boolean,
+    allowRemote: Boolean,
+    dismiss: () -> Unit,
+    deleteLocally: () -> Unit,
+    deleteRemotely: () -> Unit,
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = dismiss) {
+        DropdownMenuItem(text = { Text("Delete for Me") }, onClick = deleteLocally)
+        if (allowRemote) DropdownMenuItem(text = { Text("Delete for Everyone") }, onClick = deleteRemotely)
     }
 }

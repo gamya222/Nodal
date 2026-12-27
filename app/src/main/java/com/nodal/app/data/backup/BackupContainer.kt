@@ -16,7 +16,8 @@ internal object BackupContainer {
     const val MAX_PAYLOAD = 16 * 1024 * 1024
     private const val MAGIC = 0x4e4f44414c424b50L // NODALBKP
     private const val VERSION = 1
-    private const val SCHEMA = 1
+    const val LEGACY_SCHEMA = 1
+    const val CURRENT_SCHEMA = 2
     private const val PBKDF2_SHA256 = 1
     private const val AES_GCM = 1
     private const val ITERATIONS = 600_000
@@ -39,14 +40,14 @@ internal object BackupContainer {
     fun write(output: OutputStream, payload: ByteArray, password: CharArray) =
         credential(password).use { write(output, payload, it) }
 
-    fun write(output: OutputStream, payload: ByteArray, credential: Credential) {
-        require(payload.size in 1..MAX_PAYLOAD)
+    fun write(output: OutputStream, payload: ByteArray, credential: Credential, schema: Int = CURRENT_SCHEMA) {
+        require(payload.size in 1..MAX_PAYLOAD && schema in LEGACY_SCHEMA..CURRENT_SCHEMA)
         val salt = credential.salt
         val nonce = randomBytes(NONCE_BYTES)
         val header = ByteBuffer.allocate(HEADER_BYTES)
             .putLong(MAGIC)
             .put(VERSION.toByte())
-            .put(SCHEMA.toByte())
+            .put(schema.toByte())
             .put(PBKDF2_SHA256.toByte())
             .put(AES_GCM.toByte())
             .putInt(ITERATIONS)
@@ -59,14 +60,18 @@ internal object BackupContainer {
         output.write(ciphertext)
     }
 
-    fun read(input: InputStream, password: CharArray): ByteArray {
+    data class Payload(val schema: Int, val bytes: ByteArray)
+
+    fun read(input: InputStream, password: CharArray): ByteArray = readPayload(input, password).bytes
+
+    fun readPayload(input: InputStream, password: CharArray): Payload {
         val stream = DataInputStream(input)
         val header = ByteArray(HEADER_BYTES).also(stream::readFully)
         val fields = ByteBuffer.wrap(header)
         require(fields.long == MAGIC) { "Unrecognized backup format." }
-        require(fields.get().toInt() == VERSION && fields.get().toInt() == SCHEMA) {
-            "Unsupported backup version."
-        }
+        require(fields.get().toInt() == VERSION) { "Unsupported backup version." }
+        val schema = fields.get().toInt()
+        require(schema in LEGACY_SCHEMA..CURRENT_SCHEMA) { "Unsupported backup schema." }
         require(fields.get().toInt() == PBKDF2_SHA256 && fields.get().toInt() == AES_GCM) {
             "Unsupported backup algorithms."
         }
@@ -78,7 +83,7 @@ internal object BackupContainer {
         val ciphertext = ByteArray(size + TAG_BYTES).also(stream::readFully)
         require(stream.read() == -1) { "Unexpected data after the backup." }
         return Credential(salt, derive(password, salt)).use {
-            crypt(Cipher.DECRYPT_MODE, ciphertext, it.key, nonce, header)
+            Payload(schema, crypt(Cipher.DECRYPT_MODE, ciphertext, it.key, nonce, header))
         }
     }
 

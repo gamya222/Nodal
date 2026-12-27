@@ -5,6 +5,10 @@ import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.nodal.app.domain.messaging.MessageEnvelope
+import com.nodal.app.domain.messaging.DeletionFrame
+import com.nodal.app.domain.messaging.DeletionWindow
+import com.nodal.app.domain.messaging.SendTime
+import com.nodal.app.data.backup.preserveDeletions
 import com.nodal.app.data.backup.BackupHistory
 import com.nodal.app.data.backup.BackupSnapshotCodec
 import dagger.Module
@@ -32,8 +36,18 @@ internal data class ChatMessage(
     @PrimaryKey(autoGenerate = true) val seq: Long = 0,
     val id: String, val owner: String, val peer: String, val sender: String, val recipient: String,
     val body: String, val created: Long, val stored: Long, val status: String, val attempts: Int = 0,
+    val deletion: String? = null,
+    @ColumnInfo(defaultValue = "0") val hidden: Boolean = false,
+    val peerPin: String? = null,
+    val sendElapsed: Long? = null,
+    val sendBoot: Int? = null,
 ) {
-    fun envelope() = MessageEnvelope(UUID.fromString(id), UUID.fromString(sender), UUID.fromString(recipient), created, body)
+    fun envelope() = MessageEnvelope(UUID.fromString(id), UUID.fromString(sender), UUID.fromString(recipient),
+        created, body.takeIf { deletion == null }, if (deletion == "PENDING") DeletionFrame.REQUEST else null)
+
+    fun canDeleteForEveryone(now: SendTime, trustedPin: String?) = sender == owner && deletion == null &&
+        DeletionWindow.eligible(created, sendElapsed, sendBoot, now) &&
+        (attempts == 0 || (trustedPin != null && (peerPin == null || peerPin == trustedPin)))
 }
 
 @Entity
@@ -53,16 +67,17 @@ internal abstract class Messages {
     @Query("SELECT * FROM Conversation WHERE owner=:owner ORDER BY name,peer")
     abstract fun conversations(owner: String): Flow<List<Conversation>>
     @Query("""
-        SELECT c.*, latest.body AS preview, latest.stored AS lastMessageAt,
+        SELECT c.*, CASE WHEN latest.deletion IS NOT NULL THEN 'Message deleted' ELSE latest.body END AS preview,
+          latest.stored AS lastMessageAt,
           (SELECT COUNT(*) FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer
-            AND m.sender=c.peer AND m.seq>COALESCE(r.readThrough,0)) AS unread,
+            AND m.sender=c.peer AND m.deletion IS NULL AND m.seq>COALESCE(r.readThrough,0)) AS unread,
           EXISTS(SELECT 1 FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer
-            AND m.sender=c.owner AND m.status IN ('QUEUED','SENDING','SENT')) AS pending,
+            AND m.sender=c.owner AND m.hidden=0 AND (m.status IN ('QUEUED','SENDING','SENT') OR m.deletion='PENDING')) AS pending,
           EXISTS(SELECT 1 FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer
-            AND m.sender=c.owner AND m.status='RETRY_REQUIRED') AS failed
+            AND m.sender=c.owner AND m.hidden=0 AND (m.status='RETRY_REQUIRED' OR m.deletion IN ('UNCONFIRMED','REJECTED'))) AS failed
         FROM Conversation c
         LEFT JOIN ConversationRead r ON r.owner=c.owner AND r.peer=c.peer
-        LEFT JOIN ChatMessage latest ON latest.seq=(SELECT MAX(m.seq) FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer)
+        LEFT JOIN ChatMessage latest ON latest.seq=(SELECT MAX(m.seq) FROM ChatMessage m WHERE m.owner=c.owner AND m.peer=c.peer AND m.hidden=0)
         WHERE c.owner=:owner ORDER BY latest.seq DESC,c.name,c.peer
     """)
     abstract fun summaries(owner: String): Flow<List<ConversationSummary>>
@@ -73,7 +88,7 @@ internal abstract class Messages {
     abstract suspend fun markRead(owner: String, peer: String, through: Long)
     @Query("SELECT * FROM Conversation WHERE owner=:owner AND peer=:peer")
     abstract suspend fun known(owner: String, peer: String): Conversation?
-    @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer ORDER BY seq DESC LIMIT :limit")
+    @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND hidden=0 ORDER BY seq DESC LIMIT :limit")
     abstract fun history(owner: String, peer: String, limit: Int): Flow<List<ChatMessage>>
     @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun insert(message: ChatMessage): Long
     @Query("SELECT * FROM ChatMessage WHERE sender=:sender AND id=:id")
@@ -88,9 +103,80 @@ internal abstract class Messages {
     abstract suspend fun interrupted(owner: String, peer: String)
     @Query("SELECT status FROM ChatMessage WHERE seq=:seq")
     abstract fun status(seq: Long): Flow<String?>
-    @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND status!='DELIVERED'")
+    @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND deletion IS NULL AND status!='DELIVERED'")
     abstract suspend fun acknowledge(local: String, peer: String, id: String)
 
+    @Query("""
+        SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND sender=:owner
+        AND (status='QUEUED' OR (deletion='PENDING' AND peerPin=:pin))
+        ORDER BY CASE WHEN deletion='PENDING' THEN 0 ELSE 1 END, seq LIMIT 1
+    """)
+    abstract fun nextWork(owner: String, peer: String, pin: String?): Flow<ChatMessage?>
+
+    @Query("UPDATE ChatMessage SET status='SENDING', attempts=attempts+1, peerPin=COALESCE(peerPin,:pin) WHERE seq=:seq AND status='QUEUED'")
+    abstract suspend fun claimSend(seq: Long, pin: String?): Int
+    @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND seq=:seq")
+    abstract suspend fun selected(owner: String, peer: String, seq: Long): ChatMessage?
+    @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND sender=:sender AND id=:id")
+    abstract suspend fun selectedMessage(owner: String, peer: String, sender: String, id: String): ChatMessage?
+    @Query("SELECT deletion FROM ChatMessage WHERE seq=:seq")
+    abstract fun deletionState(seq: Long): Flow<String?>
+    @Query("UPDATE ChatMessage SET deletion='PENDING' WHERE owner=:owner AND peer=:peer AND peerPin=:pin AND deletion='UNCONFIRMED'")
+    abstract suspend fun resumeDeletions(owner: String, peer: String, pin: String)
+    @Query("UPDATE ChatMessage SET deletion='UNCONFIRMED' WHERE seq=:seq AND deletion='PENDING'")
+    abstract suspend fun deletionUnconfirmed(seq: Long)
+    @Query("""
+        UPDATE ChatMessage SET deletion='CONFIRMED'
+        WHERE owner=:owner AND sender=:owner AND peer=:peer AND recipient=:peer AND id=:id AND created=:created
+        AND peerPin=:pin AND deletion IN ('PENDING','UNCONFIRMED')
+    """)
+    abstract suspend fun confirmDeletion(owner: String, peer: String, id: String, created: Long, pin: String)
+    @Query("""
+        UPDATE ChatMessage SET deletion='REJECTED'
+        WHERE owner=:owner AND sender=:owner AND peer=:peer AND recipient=:peer AND id=:id AND created=:created
+        AND peerPin=:pin AND deletion='PENDING'
+    """)
+    abstract suspend fun rejectDeletion(owner: String, peer: String, id: String, created: Long, pin: String)
+    @Query("UPDATE ChatMessage SET body='', status='DELETED', deletion=:state, hidden=:hidden, peerPin=:pin, sendElapsed=NULL, sendBoot=NULL WHERE seq=:seq")
+    abstract suspend fun erase(seq: Long, state: String, hidden: Boolean, pin: String?)
+    @Query("SELECT COUNT(*) FROM ChatMessage WHERE owner=:owner AND peer=:peer AND deletion='EARLY'")
+    abstract suspend fun earlyDeletions(owner: String, peer: String): Int
+
+    @Transaction open suspend fun deleteForMe(owner: String, peer: String, sender: String, id: String): Boolean {
+        val row = selectedMessage(owner, peer, sender, id) ?: return false
+        erase(row.seq, row.deletion ?: "LOCAL", true, row.peerPin)
+        return true
+    }
+
+    @Transaction open suspend fun deleteForEveryone(owner: String, peer: String, id: String, now: SendTime, pin: String?): Boolean {
+        val row = selectedMessage(owner, peer, owner, id) ?: return false
+        if (!row.canDeleteForEveryone(now, pin)) return false
+        erase(row.seq, if (row.attempts == 0) "CANCELED" else "PENDING", false, row.peerPin ?: pin)
+        return true
+    }
+
+    @Transaction open suspend fun receiveDeletion(conversation: Conversation, request: MessageEnvelope, fingerprint: String): Boolean {
+        val id = request.id.toString()
+        val sender = request.sender.toString()
+        val local = request.recipient.toString()
+        if (request.deletion != DeletionFrame.REQUEST || request.text != null ||
+            local != conversation.owner || sender != conversation.peer || sender == local || request.created < 0) return false
+        val row = find(sender, id)
+        if (row != null) {
+            if (row.owner != local || row.peer != sender || row.recipient != local ||
+                row.created != request.created || row.peerPin != fingerprint) return false
+            if (row.deletion !in setOf("EARLY", "REMOTE")) erase(row.seq, "REMOTE", row.hidden, fingerprint)
+            return true
+        }
+        if (find(local, id) != null || earlyDeletions(local, sender) >= 128) return false
+        remember(conversation)
+        return insert(ChatMessage(id = id, owner = local, peer = sender, sender = sender, recipient = local,
+            body = "", created = request.created, stored = System.currentTimeMillis(), status = "DELETED",
+            deletion = "EARLY", peerPin = fingerprint)) != -1L
+    }
+
+    @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND deletion IS NOT NULL ORDER BY seq LIMIT :limit")
+    abstract suspend fun knownDeletions(owner: String, limit: Int): List<ChatMessage>
     @Query("SELECT * FROM Conversation WHERE owner=:owner ORDER BY peer LIMIT :limit")
     abstract suspend fun backupConversations(owner: String, limit: Int): List<Conversation>
     @Query("SELECT * FROM ChatMessage WHERE owner=:owner ORDER BY seq LIMIT :limit")
@@ -114,43 +200,56 @@ internal abstract class Messages {
     @Insert abstract suspend fun restoreMessages(rows: List<ChatMessage>)
     @Insert abstract suspend fun restoreReadMarkers(rows: List<ConversationRead>)
 
-    @Transaction open suspend fun replaceFromBackup(history: BackupHistory, persistMetadata: suspend () -> Unit) {
-        check(pendingRestore() != null)
+    @Transaction open suspend fun replaceFromBackup(
+        history: BackupHistory, restoredOwner: String? = history.conversations.firstOrNull()?.owner,
+        persistMetadata: suspend () -> Unit,
+    ) {
+        val rollback = checkNotNull(pendingRestore())
+        val owner = restoredOwner
+        val replacement = if (owner != null && owner == rollback.id) {
+            history.preserveDeletions(knownDeletions(owner, BackupSnapshotCodec.MAX_MESSAGES + 1),
+                backupConversations(owner, BackupSnapshotCodec.MAX_PEERS + 1))
+        } else history
         deleteReadMarkers()
         deleteMessages()
         deleteConversations()
-        restoreConversations(history.conversations)
-        restoreMessages(history.messages.map {
-            if (it.status in setOf("SENDING", "SENT")) it.copy(status = "QUEUED") else it
+        restoreConversations(replacement.conversations)
+        restoreMessages(replacement.messages.map {
+            it.copy(status = if (it.status in setOf("SENDING", "SENT")) "QUEUED" else it.status,
+                sendElapsed = null, sendBoot = null)
         })
-        restoreReadMarkers(history.markers)
+        restoreReadMarkers(replacement.markers)
         persistMetadata()
         finishRestore()
     }
 
-    @Transaction open suspend fun enqueue(owner: String, peer: String, body: String) {
+    @Transaction open suspend fun enqueue(owner: String, peer: String, body: String, time: SendTime? = null) {
         require(MessageEnvelope.valid(body) && known(owner, peer) != null)
-        val now = System.currentTimeMillis()
+        val now = time?.wall ?: System.currentTimeMillis()
         check(insert(ChatMessage(id = UUID.randomUUID().toString(), owner = owner, peer = peer,
-            sender = owner, recipient = peer, body = body, created = now, stored = now, status = "QUEUED")) != -1L)
+            sender = owner, recipient = peer, body = body, created = now, stored = now, status = "QUEUED",
+            sendElapsed = time?.elapsed, sendBoot = time?.boot)) != -1L)
     }
 
-    @Transaction open suspend fun receive(conversation: Conversation, envelope: MessageEnvelope): Boolean {
+    @Transaction open suspend fun receive(conversation: Conversation, envelope: MessageEnvelope, fingerprint: String? = null): Boolean {
         val body = envelope.text ?: return false
         val id = envelope.id.toString()
         val sender = envelope.sender.toString()
         val local = envelope.recipient.toString()
-        if (local != conversation.owner || sender != conversation.peer) return false
+        if (local != conversation.owner || sender != conversation.peer || envelope.created < 0) return false
         remember(conversation)
         val row = ChatMessage(id = id, sender = sender, owner = local, peer = sender, recipient = local,
-            body = body, created = envelope.created, stored = System.currentTimeMillis(), status = "RECEIVED")
+            body = body, created = envelope.created, stored = System.currentTimeMillis(), status = "RECEIVED", peerPin = fingerprint)
         if (insert(row) != -1L) return true
         val previous = find(sender, id) ?: return false
-        return previous.recipient == local && previous.body == body && previous.created == envelope.created
+        if (previous.owner != local || previous.peer != sender || previous.recipient != local ||
+            previous.created != envelope.created || (previous.peerPin != null && previous.peerPin != fingerprint)) return false
+        if (previous.deletion == "EARLY") erase(previous.seq, "REMOTE", previous.hidden, previous.peerPin)
+        return previous.deletion != null || previous.body == body
     }
 }
 
-@Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class, PendingBackupRestore::class], version = 3, exportSchema = true)
+@Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class, PendingBackupRestore::class], version = 4, exportSchema = true)
 internal abstract class MessageDatabase : RoomDatabase() { abstract fun messages(): Messages }
 
 internal val messageMigration1To2 = object : Migration(1, 2) {
@@ -166,12 +265,22 @@ internal val messageMigration2To3 = object : Migration(2, 3) {
     }
 }
 
+internal val messageMigration3To4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE ChatMessage ADD COLUMN deletion TEXT")
+        db.execSQL("ALTER TABLE ChatMessage ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE ChatMessage ADD COLUMN peerPin TEXT")
+        db.execSQL("ALTER TABLE ChatMessage ADD COLUMN sendElapsed INTEGER")
+        db.execSQL("ALTER TABLE ChatMessage ADD COLUMN sendBoot INTEGER")
+    }
+}
+
 @Module
 @InstallIn(SingletonComponent::class)
 internal object MessageModule {
     @Provides @Singleton fun messages(@ApplicationContext context: Context): Messages =
         Room.databaseBuilder(context, MessageDatabase::class.java, "nodal-messages.db")
-            .addMigrations(messageMigration1To2, messageMigration2To3)
+            .addMigrations(messageMigration1To2, messageMigration2To3, messageMigration3To4)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                     db.execSQL("UPDATE ChatMessage SET status='QUEUED' WHERE status IN ('SENDING','SENT')")

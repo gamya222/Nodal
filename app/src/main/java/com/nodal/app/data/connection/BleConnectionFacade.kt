@@ -197,7 +197,7 @@ internal class BleConnectionFacade(
             authenticated = { peer ->
                 if (coordinator.owns(secure)) {
                     val verified = SessionTrust(peer.id, peer.fingerprint, config.trust.read(peer.id), config.trust,
-                        peer.contactsProtocol, peer.wifiHandoffProtocol)
+                        peer.contactsProtocol, peer.wifiHandoffProtocol, peer.deletionProtocol)
                     if (coordinator.owns(secure)) {
                         when {
                             peer.id in revoking || coordinator.contactRemovalPending(peer.id) || verified.keyConflict || localId == peer.id ||

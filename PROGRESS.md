@@ -75,3 +75,10 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 - A Room rollback journal protects the previous profile and trust records while replacement history is committed. Communication waits for startup recovery.
 - Restoring preserves the logical UUID and generates a new Android Keystore installation key. Restored contacts require fresh approval. Existing remote pins still reject changed keys.
 - Optional automatic backups use a persisted Android job, a user-selected folder, and a Keystore-wrapped backup key. Physical acceptance passed on the Oppo CPH2363 and Samsung SM-M115F. The Samsung passed all five focused Android tests. The restored peer required fresh approval and the queued message arrived once. See the [physical acceptance results](docs/TESTING.md#phase-9-physical-acceptance).
+
+## Phase 10
+
+- Chat supports Delete for Me and sender-only Delete for Everyone. Local deletion hides the message and stops unsent copies from leaving the device. Remote deletion stores a placeholder and reports whether the recipient confirmed it.
+- Room 3→4 preserves history and queues while adding body-free deletion records. Authenticated deletion resumes on the matching trusted peer and uses the existing BLE and explicitly selected Wi-Fi Direct links.
+- Backup payload schema 2 includes deletion state and still reads Phase 9 backups. Restoring the same local identity preserves deletions it already knows about.
+- Physical acceptance passed on the Oppo CPH2363 and Samsung SM-M115F, including offline BLE synchronization, queued cancellation, isolated backup restore, and authenticated deletion over explicitly selected Wi-Fi Direct. See [Phase 10 physical acceptance](docs/TESTING.md#phase-10-physical-acceptance).

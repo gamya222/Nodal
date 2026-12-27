@@ -304,3 +304,31 @@ The Phase 9 app was installed on an Oppo CPH2363 and a Samsung SM-M115F using AD
 The synthetic BLE session was disconnected. Temporary backup files and the generated test password were removed. The app and isolated acceptance installation remain installed. The standard debug APK was regenerated at its usual output path after the isolated build.
 
 **PHASE 9 PHYSICALLY ACCEPTED**
+
+## Phase 10 message deletion
+
+The final targeted JVM run passed 47 tests with zero failures or skips. It covered the original send clock and two-minute boundary, malformed deletion frames, authentication and session binding, real TLS through the Wi-Fi Direct test adapter, capability negotiation with older peers, revocation, schema 1 backup compatibility, and backup tombstone validation and merging.
+
+A host SQLite check applied the production Room 3→4 SQL to the exported Phase 9 schema. It compared the resulting columns and indices with the version 4 schema, verified existing conversation, read and delivery records, and checked the production preview and late-acknowledgement queries after a body-free deletion.
+
+The incremental debug and instrumentation APK builds passed. Lint reported zero errors and nine existing warnings. The Android tests for Room migration and reopen, deletion ordering and authorization, Compose actions, and crash-safe backup replacement compiled. They were not executed on a device or emulator.
+
+Physical acceptance should exercise both deletion actions on open chats, offline and in-flight deletion across reconnect, duplicate request and acknowledgement handling, changed or revoked keys, a manual Wi-Fi Direct session, activity recreation, and restore from both backup schemas without resurrecting known deletions. The Phase 9 physical acceptance does not cover the new feature.
+
+### Phase 10 physical acceptance
+
+The Phase 10 APK updated in place on the Oppo CPH2363 and Samsung SM-M115F. The Oppo's pre-existing isolated test installation was also updated using the same sources under its existing package ID. This retained the trusted test pair and both sets of existing app data. The Samsung passed all eight focused Android instrumentation tests covering deletion persistence, authorization, migration, backup replacement and the chat menu.
+
+| Scenario | Result | Observed evidence |
+| --- | --- | --- |
+| Delete for Me | PASS | Samsung hid its incoming copy and retained a body-free local marker. The Oppo's sent copy remained visible. The Samsung copy stayed hidden after BLE reconnection. |
+| Delete for Everyone over BLE | PASS | The sender used the action within two minutes. Both open chats showed the placeholder and the sender showed Deletion confirmed. |
+| Eligibility | PASS | The recipient's menu offered only local deletion. The sender's menu also offered only local deletion for a Phase 10 message observed at 259 seconds of age. |
+| Offline deletion | PASS | The sender recorded Deletion pending while the recipient was stopped. After reconnect, the recipient showed a placeholder and the sender confirmed the matching deletion. |
+| Queued cancellation and late updates | PASS | The sender recorded Canceled before sending with zero attempts. No recipient copy appeared after reconnect. Focused Android instrumentation verified replay suppression and that a late delivery acknowledgement did not resurrect a deleted row. |
+| Restart and backup restore | PASS | Both apps retained their deletion state after restart. A password-protected backup restored into a fresh isolated Samsung package with the same two remote markers and one hidden local marker. All three kept their original message IDs and empty bodies. The focused restore instrumentation separately verified that an older backup did not requeue a locally deleted message. |
+| Wi-Fi Direct | PASS | An initial BLE-to-Wi-Fi Direct handoff failed before authentication. A separate explicit connection from idle reached an authenticated Wi-Fi Direct chat. The sender confirmed deletion, the recipient no longer showed the original, and both databases recorded body-free deletion markers for the same message ID. |
+
+Temporary backup files and the generated test password were removed. Both phones kept their original Wi-Fi, Bluetooth, and mobile-data settings. No functional changes were needed for acceptance.
+
+**PHASE 10 PHYSICALLY ACCEPTED**

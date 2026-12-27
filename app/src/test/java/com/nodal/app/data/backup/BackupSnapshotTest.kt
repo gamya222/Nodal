@@ -67,6 +67,45 @@ class BackupSnapshotTest {
         }
     }
 
+    @Test fun authenticatedLegacySchemaStillRestoresMessages() {
+        val password = "legacy backup passphrase".toCharArray()
+        val schema = BackupContainer.LEGACY_SCHEMA
+        val payload = BackupSnapshotCodec.encode(snapshot, schema)
+        val file = BackupContainer.credential(password).use { key ->
+            ByteArrayOutputStream().apply { BackupContainer.write(this, payload, key, schema) }.toByteArray()
+        }
+        val decoded = BackupContainer.readPayload(file.inputStream(), password)
+        assertEquals(schema, decoded.schema)
+        assertEquals(snapshot, BackupSnapshotCodec.decode(decoded.bytes, decoded.schema))
+    }
+
+    @Test fun deletionSnapshotsPreservePendingAndConfirmedStatesWithoutBodies() {
+        val pending = message.copy(body = "", attempts = 1, status = "DELETED", deletion = "PENDING", peerPin = "a".repeat(64))
+        val confirmed = pending.copy(seq = 2, id = UUID.randomUUID().toString(), deletion = "CONFIRMED", hidden = true)
+        val deleted = snapshot.copy(history = snapshot.history.copy(messages = listOf(pending, confirmed)))
+        assertEquals(deleted, BackupSnapshotCodec.decode(BackupSnapshotCodec.encode(deleted)))
+        for (invalid in listOf(
+            pending.copy(body = "Body must never accompany a marker"),
+            pending.copy(peerPin = null),
+            pending.copy(status = "QUEUED"),
+            pending.copy(deletion = "UNSUPPORTED"),
+        )) {
+            val bad = deleted.copy(history = deleted.history.copy(messages = listOf(invalid, confirmed)))
+            assertThrows(IllegalArgumentException::class.java) { BackupSnapshotCodec.decode(BackupSnapshotCodec.encode(bad)) }
+        }
+    }
+
+    @Test fun aKnownTombstoneOverridesAnOlderBackupsQueuedBody() {
+        val local = message.copy(body = "", status = "DELETED", deletion = "LOCAL", hidden = true)
+        val merged = snapshot.history.preserveDeletions(listOf(local), listOf(conversation))
+        assertEquals(local, merged.messages.single())
+        val missing = BackupHistory(emptyList(), emptyList(), emptyList()).preserveDeletions(listOf(local), listOf(conversation))
+        assertEquals(local, missing.messages.single())
+        assertEquals(listOf(conversation), missing.conversations)
+        val conflicting = snapshot.history.copy(messages = listOf(message.copy(created = message.created + 1)))
+        assertThrows(IllegalStateException::class.java) { conflicting.preserveDeletions(listOf(local), listOf(conversation)) }
+    }
+
     @Test fun refusesOversizedPayloadInsteadOfTruncating() {
         val large = message.copy(body = "x".repeat(452))
         val oversized = snapshot.copy(history = snapshot.history.copy(messages = List(40_000) { large }))

@@ -21,7 +21,7 @@ import javax.net.ssl.X509TrustManager
 import javax.security.auth.x500.X500Principal
 
 internal data class TlsPeer(val id: UUID, val fingerprint: String, val contactsProtocol: Boolean = false,
-    val wifiHandoffProtocol: Boolean = false)
+    val wifiHandoffProtocol: Boolean = false, val deletionProtocol: Boolean = false)
 
 internal fun tlsPeer(certificate: X509Certificate): TlsPeer {
     val subject = certificate.subjectX500Principal.getName(X500Principal.RFC2253)

@@ -31,6 +31,7 @@ internal class SessionTrust(
     val store: PeerTrustStore,
     val contactsProtocol: Boolean = false,
     val wifiHandoffProtocol: Boolean = false,
+    val deletionProtocol: Boolean = false,
 ) {
     val trusted get() = previous?.let { !it.revoked && it.keyVersion == 1 && it.fingerprint == fingerprint } == true
     val keyConflict get() = previous?.let { !it.revoked && !trusted } == true

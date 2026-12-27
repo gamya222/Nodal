@@ -105,6 +105,27 @@ class BackupRestoreTest {
         }
     }
 
+    @Test fun restoringAnOlderSnapshotDoesNotRequeueALocallyDeletedBody() = runBlocking {
+        fixture {
+            val older = snapshot()
+            val owner = older.profile.identity.deviceId
+            val row = older.history.messages.single()
+            try {
+                repository.restore(older, replaceConfirmed = false)
+                assertTrue(db.messages().deleteForMe(row.owner, row.peer, row.sender, row.id))
+                repository.restore(older, replaceConfirmed = true)
+                assertNull(db.messages().next(row.owner, row.peer).first())
+                val known = checkNotNull(db.messages().find(row.sender, row.id))
+                assertTrue(known.hidden)
+                assertEquals("LOCAL", known.deletion)
+                assertEquals("", known.body)
+                assertTrue(db.messages().history(row.owner, row.peer, 10).first().isEmpty())
+            } finally {
+                removeTestKeys(owner)
+            }
+        }
+    }
+
     @Test fun schedulingPausesOnPasswordChangeAndDisableRemovesCredential() = runBlocking {
         automationFixture { automation, scheduling, alias ->
             automation.configure("first backup password".toCharArray())

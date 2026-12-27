@@ -22,6 +22,33 @@ internal data class BackupHistory(
 )
 internal data class BackupSnapshot(val profile: BackupProfile, val contacts: List<PeerTrust>, val history: BackupHistory)
 
+/** Keep deletions already known to this installation when replacing its own history with an older backup. */
+internal fun BackupHistory.preserveDeletions(
+    known: List<ChatMessage>, localConversations: List<Conversation>,
+): BackupHistory {
+    require(known.size <= BackupSnapshotCodec.MAX_MESSAGES)
+    val restored = messages.associateByTo(linkedMapOf()) { it.sender to it.id }
+    val peers = conversations.associateByTo(linkedMapOf()) { it.peer }
+    val localNames = localConversations.associateBy { it.peer }
+    var sequence = messages.maxOfOrNull { it.seq } ?: 0L
+    for (marker in known) {
+        val key = marker.sender to marker.id
+        val old = restored[key]
+        if (old != null && (old.owner != marker.owner || old.peer != marker.peer ||
+                old.recipient != marker.recipient || old.created != marker.created)) {
+            error("Backup conflicts with an existing deletion marker.")
+        }
+        if (marker.peer !in peers) peers[marker.peer] = checkNotNull(localNames[marker.peer])
+        val advanced = old?.takeIf {
+            it.deletion != null && (marker.deletion == "LOCAL" ||
+                (it.peerPin == marker.peerPin && it.deletion == "CONFIRMED"))
+        } ?: marker
+        restored[key] = advanced.copy(seq = old?.seq ?: ++sequence, hidden = advanced.hidden || marker.hidden || old?.hidden == true)
+    }
+    require(restored.size <= BackupSnapshotCodec.MAX_MESSAGES && peers.size <= BackupSnapshotCodec.MAX_PEERS)
+    return copy(conversations = peers.values.toList(), messages = restored.values.sortedBy { it.seq })
+}
+
 internal object BackupSnapshotCodec {
     const val MAX_PEERS = 10_000
     const val MAX_MESSAGES = 50_000
@@ -29,7 +56,8 @@ internal object BackupSnapshotCodec {
     private val fingerprint = Regex("[0-9a-f]{64}")
     private val outgoingStates = setOf("QUEUED", "SENDING", "SENT", "RETRY_REQUIRED", "DELIVERED")
 
-    fun encode(snapshot: BackupSnapshot): ByteArray = boundedBytes {
+    fun encode(snapshot: BackupSnapshot, schema: Int = BackupContainer.CURRENT_SCHEMA): ByteArray = boundedBytes {
+        require(schema in BackupContainer.LEGACY_SCHEMA..BackupContainer.CURRENT_SCHEMA)
         val (profile, contacts, history) = snapshot
         writeUTF(profile.identity.deviceId.toString())
         writeUTF(profile.identity.username)
@@ -51,12 +79,18 @@ internal object BackupSnapshotCodec {
             writeLong(it.stored)
             writeUTF(it.status)
             writeInt(it.attempts)
+            if (schema == BackupContainer.CURRENT_SCHEMA) {
+                writeUTF(it.deletion.orEmpty())
+                writeBoolean(it.hidden)
+                writeUTF(it.peerPin.orEmpty())
+            } else require(it.deletion == null && !it.hidden && it.peerPin == null)
         }
         writeInt(history.markers.size)
         history.markers.forEach { writeUTF(it.peer); writeLong(it.readThrough) }
     }
 
-    fun decode(payload: ByteArray): BackupSnapshot = parse(payload) {
+    fun decode(payload: ByteArray, schema: Int = BackupContainer.CURRENT_SCHEMA): BackupSnapshot = parse(payload) {
+        require(schema in BackupContainer.LEGACY_SCHEMA..BackupContainer.CURRENT_SCHEMA)
         val identity = DeviceIdentity(uuid(), readUTF(), Instant.parse(readUTF()))
         require(UsernameValidator().validate(identity.username) == UsernameValidation.Valid(identity.username))
         val profile = BackupProfile(identity, uuid())
@@ -84,12 +118,30 @@ internal object BackupSnapshotCodec {
             val sender = if (outgoing) owner else peer
             val recipient = if (outgoing) peer else owner
             require(seq > lastSequence && seq <= MAX_SEQUENCE && peer in peers)
-            require(unique.add(sender to id) && MessageEnvelope.valid(body))
+            require(unique.add(sender to id))
             require(created >= 0 && stored >= 0 && attempts >= 0)
-            require(if (outgoing) status in outgoingStates else status == "RECEIVED" && attempts == 0)
-            require(status != "DELIVERED" || attempts > 0)
+            val current = schema == BackupContainer.CURRENT_SCHEMA
+            val deletion = if (current) readUTF().takeIf(String::isNotEmpty) else null
+            val hidden = current && readBoolean()
+            val pin = if (current) readUTF().takeIf(String::isNotEmpty) else null
+            require(pin == null || fingerprint.matches(pin))
+            if (deletion == null) {
+                require(!hidden && MessageEnvelope.valid(body))
+                require(if (outgoing) status in outgoingStates else status == "RECEIVED" && attempts == 0)
+                require(status != "DELIVERED" || attempts > 0)
+            } else {
+                require(status == "DELETED" && body.isEmpty())
+                require(when (deletion) {
+                    "LOCAL" -> hidden
+                    "CANCELED" -> outgoing && attempts == 0
+                    "PENDING", "UNCONFIRMED", "CONFIRMED", "REJECTED" -> outgoing && attempts > 0 && pin != null
+                    "EARLY", "REMOTE" -> !outgoing && pin != null
+                    else -> false
+                })
+            }
             lastSequence = seq
-            ChatMessage(seq, id, owner, peer, sender, recipient, body, created, stored, status, attempts)
+            ChatMessage(seq, id, owner, peer, sender, recipient, body, created, stored, status, attempts,
+                deletion, hidden, pin)
         }
         val marked = mutableSetOf<String>()
         val markers = rows(MAX_PEERS) {

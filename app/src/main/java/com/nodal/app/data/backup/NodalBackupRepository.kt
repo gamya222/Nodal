@@ -68,11 +68,11 @@ internal class NodalBackupRepository @Inject constructor(
     suspend fun read(source: Uri, password: CharArray): BackupSnapshot = withContext(Dispatchers.IO) {
         require(source.scheme == ContentResolver.SCHEME_CONTENT)
         val input = resolver.openInputStream(source) ?: throw IOException("No input stream")
-        val payload = input.use { BackupContainer.read(it, password) }
+        val payload = input.use { BackupContainer.readPayload(it, password) }
         try {
-            BackupSnapshotCodec.decode(payload)
+            BackupSnapshotCodec.decode(payload.bytes, payload.schema)
         } finally {
-            payload.fill(0)
+            payload.bytes.fill(0)
         }
     }
 
@@ -104,7 +104,7 @@ internal class NodalBackupRepository @Inject constructor(
             withContext(NonCancellable) {
                 messages.stageRestore(rollback)
                 try {
-                    messages.replaceFromBackup(snapshot.history) {
+                    messages.replaceFromBackup(snapshot.history, id.toString()) {
                         trust.restoreContacts(contacts, requireApproval = true)
                         identities.restoreProfile(profile, generation)
                     }

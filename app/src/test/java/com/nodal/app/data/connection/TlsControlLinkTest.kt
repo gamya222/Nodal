@@ -11,6 +11,7 @@ import com.nodal.app.domain.connection.SessionAuthentication
 import com.nodal.app.domain.connection.ControlFragments
 import com.nodal.app.domain.connection.TransportKind
 import com.nodal.app.domain.messaging.MessageEnvelope
+import com.nodal.app.domain.messaging.DeletionFrame
 import com.nodal.app.domain.model.DeviceIdentity
 import java.nio.file.Files
 import java.nio.file.Path
@@ -92,7 +93,9 @@ class TlsControlLinkTest {
         override fun close() = Unit
     }
 
-    private class Pairing(scope: CoroutineScope, legacyServer: Boolean = false, contactsV1: Boolean = false) : AutoCloseable {
+    private class Pairing(
+        scope: CoroutineScope, legacyServer: Boolean = false, contactsV1: Boolean = false, deletion: Boolean = true,
+    ) : AutoCloseable {
         val sentByAlice = Wire()
         private val sentByBob = Wire()
         val ready = Channel<TlsPeer>(2)
@@ -101,7 +104,7 @@ class TlsControlLinkTest {
         val a = TlsControlLink(scope, sentByAlice, aliceContext, true, { ready.send(it) }, {}, { failed.trySend(Unit) })
         val b = TlsControlLink(scope, sentByBob, bobContext, false, { ready.send(it) },
             { received.trySend(it) }, { failed.trySend(Unit) }, offerContactsProtocol = !legacyServer,
-            offerWifiHandoff = !contactsV1)
+            offerWifiHandoff = !contactsV1, offerDeletion = deletion && !contactsV1)
 
         init { sentByAlice.remote = b; sentByBob.remote = a }
         suspend fun handshake(): List<TlsPeer> {
@@ -241,6 +244,8 @@ class TlsControlLinkTest {
                 b.state.first { it.phase == ConnectionPhase.INCOMING_PENDING }
                 val text = MessageEnvelope(UUID.randomUUID(), alice, bob, 1L, "Queued message")
                 assertFalse(a.transmit(UUID.randomUUID(), text) {})
+                val deletion = text.copy(text = null, deletion = DeletionFrame.REQUEST)
+                assertFalse(a.transmit(UUID.randomUUID(), deletion) {})
                 b.accept()
                 val first = approved(a)
                 approved(b)
@@ -260,12 +265,20 @@ class TlsControlLinkTest {
                 a.messagingReceiver { _, envelope -> ack.trySend(envelope) }
                 b.messagingReceiver { session, message ->
                     received.trySend(message)
-                    b.transmit(session, message.copy(sender = bob, recipient = alice, text = null)) {}
+                    b.transmit(session, message.copy(sender = bob, recipient = alice, text = null,
+                        deletion = message.deletion?.let { DeletionFrame.ACK })) {}
                 }
                 assertFalse(a.transmit(checkNotNull(first.messagingSession), text) {})
                 assertTrue(a.transmit(checkNotNull(current.messagingSession), text) {})
                 assertEquals(text, received.receive())
                 assertEquals(text.id, ack.receive().id)
+                assertTrue(current.deletionSupported)
+                assertFalse(a.transmit(checkNotNull(first.messagingSession), deletion) {})
+                assertFalse(a.transmit(checkNotNull(current.messagingSession), deletion.copy(recipient = UUID.randomUUID())) {})
+                assertFalse(a.transmit(checkNotNull(current.messagingSession), deletion.copy(sender = bob)) {})
+                assertTrue(a.transmit(checkNotNull(current.messagingSession), deletion) {})
+                assertEquals(deletion, received.receive())
+                assertEquals(deletion.copy(sender = bob, recipient = alice, deletion = DeletionFrame.ACK), ack.receive())
                 a.wifiListener.ended(next, "Link lost")
                 b.wifiListener.ended(nextRemote, "Link lost")
 
@@ -275,7 +288,7 @@ class TlsControlLinkTest {
                 copy.wifiListener.ended(cloned, "Closed")
 
                 val (_, fresh) = open(a, b)
-                approved(a)
+                val beforeRevocation = approved(a)
                 approved(b)
                 b.revokeTrust(alice)
                 b.state.first { it.phase == ConnectionPhase.DISCONNECTED }
@@ -284,6 +297,7 @@ class TlsControlLinkTest {
                 assertEquals(null, b.state.value.messagingSession)
                 aStore.observe(bob).first { it?.revoked == true }
                 a.state.first { it.phase == ConnectionPhase.DISCONNECTED }
+                assertFalse(a.transmit(checkNotNull(beforeRevocation.messagingSession), deletion) {})
                 val (reapproval, _) = open(a, b)
                 b.state.first { it.phase == ConnectionPhase.INCOMING_PENDING }
                 assertEquals(null, b.state.value.messagingSession)
@@ -347,9 +361,12 @@ class TlsControlLinkTest {
 
     @Test fun contactsCapabilityIsNegotiatedWithoutBreakingLegacyTls() = runBlocking {
         withTimeout(10_000) {
-            Pairing(this).use { assertTrue(it.handshake().all(TlsPeer::wifiHandoffProtocol)) }
+            Pairing(this).use { assertTrue(it.handshake().all { peer -> peer.wifiHandoffProtocol && peer.deletionProtocol }) }
+            Pairing(this, deletion = false).use {
+                assertTrue(it.handshake().all { peer -> peer.wifiHandoffProtocol && !peer.deletionProtocol })
+            }
             Pairing(this, contactsV1 = true).use {
-                assertTrue(it.handshake().all { peer -> peer.contactsProtocol && !peer.wifiHandoffProtocol })
+                assertTrue(it.handshake().all { peer -> peer.contactsProtocol && !peer.wifiHandoffProtocol && !peer.deletionProtocol })
             }
             Pairing(this, legacyServer = true).use { assertTrue(it.handshake().none(TlsPeer::contactsProtocol)) }
         }
