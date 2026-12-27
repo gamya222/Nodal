@@ -17,7 +17,8 @@ internal object BackupContainer {
     private const val MAGIC = 0x4e4f44414c424b50L // NODALBKP
     private const val VERSION = 1
     const val LEGACY_SCHEMA = 1
-    const val CURRENT_SCHEMA = 2
+    const val DELETION_SCHEMA = 2
+    const val CURRENT_SCHEMA = 3
     private const val PBKDF2_SHA256 = 1
     private const val AES_GCM = 1
     private const val ITERATIONS = 600_000

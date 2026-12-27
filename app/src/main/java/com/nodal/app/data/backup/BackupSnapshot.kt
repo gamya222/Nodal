@@ -1,6 +1,8 @@
 package com.nodal.app.data.backup
 
 import com.nodal.app.data.messaging.ChatMessage
+import com.nodal.app.data.messaging.AttachmentRecord
+import com.nodal.app.domain.messaging.AttachmentInfo
 import com.nodal.app.data.messaging.Conversation
 import com.nodal.app.data.messaging.ConversationRead
 import com.nodal.app.domain.connection.PeerTrust
@@ -19,6 +21,7 @@ internal data class BackupHistory(
     val conversations: List<Conversation>,
     val messages: List<ChatMessage>,
     val markers: List<ConversationRead>,
+    val attachments: List<AttachmentRecord> = emptyList(),
 )
 internal data class BackupSnapshot(val profile: BackupProfile, val contacts: List<PeerTrust>, val history: BackupHistory)
 
@@ -79,7 +82,7 @@ internal object BackupSnapshotCodec {
             writeLong(it.stored)
             writeUTF(it.status)
             writeInt(it.attempts)
-            if (schema == BackupContainer.CURRENT_SCHEMA) {
+            if (schema >= BackupContainer.DELETION_SCHEMA) {
                 writeUTF(it.deletion.orEmpty())
                 writeBoolean(it.hidden)
                 writeUTF(it.peerPin.orEmpty())
@@ -87,6 +90,14 @@ internal object BackupSnapshotCodec {
         }
         writeInt(history.markers.size)
         history.markers.forEach { writeUTF(it.peer); writeLong(it.readThrough) }
+        require(history.attachments.size <= MAX_MESSAGES)
+        if (schema == BackupContainer.CURRENT_SCHEMA) {
+            writeInt(history.attachments.size)
+            history.attachments.forEach { row ->
+                writeUTF(row.sender); writeUTF(row.id); writeUTF(row.name); writeUTF(row.mime)
+                writeInt(row.size); writeUTF(row.hash); writeUTF(row.state); writeInt(row.progress)
+            }
+        } else require(history.attachments.isEmpty())
     }
 
     fun decode(payload: ByteArray, schema: Int = BackupContainer.CURRENT_SCHEMA): BackupSnapshot = parse(payload) {
@@ -120,14 +131,15 @@ internal object BackupSnapshotCodec {
             require(seq > lastSequence && seq <= MAX_SEQUENCE && peer in peers)
             require(unique.add(sender to id))
             require(created >= 0 && stored >= 0 && attempts >= 0)
-            val current = schema == BackupContainer.CURRENT_SCHEMA
+            val current = schema >= BackupContainer.DELETION_SCHEMA
             val deletion = if (current) readUTF().takeIf(String::isNotEmpty) else null
             val hidden = current && readBoolean()
             val pin = if (current) readUTF().takeIf(String::isNotEmpty) else null
             require(pin == null || fingerprint.matches(pin))
             if (deletion == null) {
                 require(!hidden && MessageEnvelope.valid(body))
-                require(if (outgoing) status in outgoingStates else status == "RECEIVED" && attempts == 0)
+                require((schema == BackupContainer.CURRENT_SCHEMA && status == "ATTACHMENT") ||
+                    if (outgoing) status in outgoingStates else status == "RECEIVED" && attempts == 0)
                 require(status != "DELIVERED" || attempts > 0)
             } else {
                 require(status == "DELETED" && body.isEmpty())
@@ -150,7 +162,23 @@ internal object BackupSnapshotCodec {
             require(peer in peers && marked.add(peer) && through in 0..lastSequence)
             ConversationRead(owner, peer, through)
         }
-        BackupSnapshot(profile, contacts, BackupHistory(conversations, messages, markers))
+        val byKey = messages.associateBy { it.sender to it.id }
+        val keys = hashSetOf<Pair<String, String>>()
+        val attachments = if (schema == BackupContainer.CURRENT_SCHEMA) rows(MAX_MESSAGES) {
+            val sender = uuid().toString()
+            val id = uuid().toString()
+            val message = checkNotNull(byKey[sender to id])
+            require(keys.add(sender to id) && (message.status == "ATTACHMENT" || message.deletion != null))
+            val info = AttachmentInfo(readUTF(), readUTF(), readInt(), readUTF())
+            val state = readUTF()
+            val progress = readInt()
+            require(info.valid() && progress in 0..info.size && (state != "DELIVERED" || progress == info.size))
+            require(state in setOf("OFFERED", "AWAITING", "ACCEPTED", "TRANSFERRING", "DELIVERED", "REJECTED", "CANCELLED", "RETRY"))
+            AttachmentRecord(sender, id, owner, message.peer, info.name, info.mime, info.size, info.sha256, state, progress,
+                available = false, archived = true)
+        } else emptyList()
+        require(messages.none { it.status == "ATTACHMENT" && (it.sender to it.id) !in keys })
+        BackupSnapshot(profile, contacts, BackupHistory(conversations, messages, markers, attachments))
     }
 
     fun encodeContacts(contacts: List<PeerTrust>) = boundedBytes { writeContacts(contacts) }

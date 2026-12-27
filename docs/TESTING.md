@@ -332,3 +332,22 @@ The Phase 10 APK updated in place on the Oppo CPH2363 and Samsung SM-M115F. The 
 Temporary backup files and the generated test password were removed. Both phones kept their original Wi-Fi, Bluetooth, and mobile-data settings. No functional changes were needed for acceptance.
 
 **PHASE 10 PHYSICALLY ACCEPTED**
+
+## Phase 11 attachments
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest --tests '*.AttachmentProtocolTest' --tests '*.BackupContainerTest' --tests '*.BackupSnapshotTest' --tests '*.TlsControlLinkTest' --tests '*.ConnectionControlProtocolTest' --tests '*.ConnectionCoordinatorTest' --tests '*.MessageDeletionTest' --tests '*.BleConnectionFacadeTest' :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+```
+
+The targeted JVM run reported **50 passed, 0 failed, 0 skipped**. Host coverage included wire bounds, size and transport thresholds, staged-source failure, low storage, duplicate chunks, integrity rejection, idle leases, backup compatibility, and attachment framing on an approved TLS session. A host SQLite check ran the production Room 4→5 migration against the exported version-4 schema. It preserved the Phase 10 queue, deletion marker, conversation, read state, and restore journal and matched the new exported table and index.
+
+Incremental debug and instrumentation APK builds passed. Lint reported **0 errors and 12 warnings**, including filesystem free-space advisories. Android cases for consent, file round trips with fake transports, revoked trust, lost acknowledgements, Wi-Fi setup failure, transport replacement, and Room migration compiled. The Android cases and on-radio transfers await device execution.
+
+### Physical acceptance checklist
+
+- Upgrade a Phase 10 copy and run the Android attachment and migration tests. Verify existing chats, queued text and deletion markers.
+- Select and preview an image, then cancel. Confirm there is no remote offer. Test document selection and unavailable URI access.
+- Send a small file over BLE. Reject one offer, accept another, and observe progress, verified delivery and the exported file. Measure the 32 KiB case.
+- Accept a larger file over Wi-Fi Direct. Verify no Wi-Fi setup before acceptance, resume existing chat over BLE after the idle timeout, and try a setup failure without oversized BLE fallback.
+- Interrupt, cancel, retry, revoke, and rotate during transfers. Confirm stable IDs, no duplicate received file, and text progress on BLE where available.
+- Test both deletion actions, backup restore of attachment details, the exclusion of file contents, and preservation of prior deletion markers.

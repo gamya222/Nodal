@@ -21,6 +21,7 @@ internal class DeliveryCoordinator(
     private val ackTimeoutMs: Long = ACK_TIMEOUT_MS,
     private val onWriteTimeout: (UUID) -> Unit = {},
     private val trustedPin: suspend (UUID) -> String? = { null },
+    private val textAllowed: (ConnectionState) -> Boolean = { true },
 ) {
     companion object {
         const val ACK_TIMEOUT_MS = 8_000L
@@ -59,7 +60,8 @@ internal class DeliveryCoordinator(
                         messages.resumeDeletions(owner, remote, pin)
                     }
                     while (currentCoroutineContext().isActive) {
-                        val row = messages.nextWork(owner, remote, pin).filterNotNull().first()
+                        val work = if (textAllowed(current)) messages.nextWork(owner, remote, pin) else messages.nextDeletion(owner, remote, pin)
+                        val row = work.filterNotNull().first()
                         if (connection.value.finishing) return@collectLatest
                         val writeCompleted = if (row.deletion == "PENDING") sendDeletion(session, row)
                         else sendText(session, row)

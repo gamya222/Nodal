@@ -7,6 +7,7 @@ import com.nodal.app.data.connection.DeviceTlsIdentity
 import com.nodal.app.data.local.DataStorePeerTrust
 import com.nodal.app.data.local.IdentityDataStoreRepository
 import com.nodal.app.data.messaging.Messages
+import com.nodal.app.data.messaging.AttachmentFiles
 import com.nodal.app.data.messaging.PendingBackupRestore
 import com.nodal.app.domain.model.DeviceIdentity
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -29,6 +30,7 @@ internal class NodalBackupRepository @Inject constructor(
     private val trust: DataStorePeerTrust,
     private val messages: Messages,
     private val tls: DeviceTlsIdentity,
+    private val attachments: AttachmentFiles = AttachmentFiles(context),
 ) {
     private val resolver = context.contentResolver
     private val operation = Mutex()
@@ -116,6 +118,8 @@ internal class NodalBackupRepository @Inject constructor(
                     }
                     throw error
                 }
+                // Metadata-only replacement owns no restored blobs. Clean files only after the Room commit.
+                runCatching { attachments.disk.removeOrphans(messages.availableAttachments()) }
             }
         }
     }

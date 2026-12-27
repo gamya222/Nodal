@@ -1,0 +1,176 @@
+package com.nodal.app.presentation.screens.discovery
+
+import android.graphics.Bitmap
+import android.net.Uri
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
+import com.nodal.app.data.messaging.AttachmentRecord
+import com.nodal.app.data.messaging.AttachmentSelection
+import com.nodal.app.data.messaging.Conversation
+import com.nodal.app.domain.messaging.AttachmentPolicy
+import com.nodal.app.domain.messaging.SendTime
+import com.nodal.app.presentation.permissions.rememberRuntimePermissionRequester
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+@Composable
+internal fun AttachmentWifiPermissions(vm: NearbyDevicesViewModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var checked by remember { mutableIntStateOf(0) }
+    val issue = vm.wifiIssue
+    val pending = remember(context, checked, issue) {
+        vm.wifiRequired.filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    }
+    val requester = rememberRuntimePermissionRequester(vm.history, scope) { checked++; vm.refresh() }
+    if (pending.isNotEmpty()) TextButton(enabled = !requester.isRequesting, onClick = { requester.request(pending) }) {
+        Text("Allow Wi-Fi Direct for large attachments")
+    }
+}
+
+@Composable
+internal fun AttachmentPicker(vm: NearbyDevicesViewModel, conversation: Conversation, enabled: Boolean, time: () -> SendTime) {
+    var picker by rememberSaveable { mutableStateOf(false) }
+    var chosen by rememberSaveable(conversation.peer) { mutableStateOf<String?>(null) }
+    var selection by remember { mutableStateOf<AttachmentSelection?>(null) }
+    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var staging by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> chosen = uri?.toString() }
+    val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> chosen = uri?.toString() }
+    LaunchedEffect(chosen) {
+        selection = null
+        preview = null
+        error = null
+        val uri = chosen?.let(Uri::parse) ?: return@LaunchedEffect
+        try {
+            val inspected = vm.attachmentFiles.inspect(uri)
+            selection = inspected
+            if (inspected.mime.startsWith("image/")) preview = vm.attachmentFiles.thumbnail { vm.attachmentFiles.source(uri) }
+        } catch (e: CancellationException) { throw e }
+        catch (e: IllegalArgumentException) { error = e.message ?: "This file is unsupported." }
+        catch (_: Exception) { error = "The selected file is unavailable or unsupported." }
+    }
+    TextButton(onClick = { picker = true }, enabled = enabled && !staging) { Text("Attach") }
+    if (picker) AlertDialog(onDismissRequest = { picker = false }, title = { Text("Select an attachment") },
+        text = { Text("Images and supported documents up to 25 MiB.") },
+        confirmButton = { TextButton(onClick = { picker = false; photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) { Text("Photos") } },
+        dismissButton = { TextButton(onClick = { picker = false; document.launch(AttachmentPolicy.types.toTypedArray()) }) { Text("Documents") } })
+    val uri = chosen?.let(Uri::parse)
+    val selected = selection
+    if (uri != null) AlertDialog(onDismissRequest = { if (!staging) chosen = null }, title = { Text("Send attachment?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                preview?.let { Image(it.asImageBitmap(), contentDescription = "Selected image preview", modifier = Modifier.heightIn(max = 160.dp)) }
+                selected?.let {
+                    Text(it.name)
+                    Text(it.mime)
+                    Text(it.size?.let(::attachmentSize) ?: "Size will be checked when you send")
+                    if ((it.size ?: 0) > AttachmentPolicy.BLE_LIMIT) Text("Wi-Fi Direct starts after the recipient accepts.")
+                }
+                if (selected == null && error == null) Text("Reading file details…")
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = { TextButton(onClick = {
+            if (selected != null) {
+                staging = true
+                val sentAt = time()
+                scope.launch {
+                    try { vm.attachments.send(conversation, selected, sentAt) { vm.attachmentFiles.source(uri) }; chosen = null }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: IllegalArgumentException) { error = e.message ?: "The file cannot be sent." }
+                    catch (_: Exception) { error = "Could not stage the attachment. Check file access, contact trust, and storage." }
+                    finally { staging = false }
+                }
+            }
+        }, enabled = enabled && selected != null && !staging) { Text(if (staging) "Preparing…" else "Send") } },
+        dismissButton = { TextButton(onClick = { chosen = null }, enabled = !staging) { Text("Cancel") } })
+}
+
+@Composable
+internal fun AttachmentMessage(vm: NearbyDevicesViewModel, row: AttachmentRecord, senderName: String, trusted: Boolean, onError: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var working by remember(row.id) { mutableStateOf(false) }
+    var thumb by remember(row.id) { mutableStateOf<Bitmap?>(null) }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(row.mime)) { uri ->
+        if (uri != null) scope.launch {
+            try {
+                val current = vm.messages.attachment(row.sender, row.id)?.takeIf { it.available } ?: error("Attachment unavailable")
+                vm.attachmentFiles.export(current, uri)
+            }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { onError("Could not save the attachment.") }
+        }
+    }
+    LaunchedEffect(row.id, row.available) {
+        thumb = null
+        if (row.available && row.mime.startsWith("image/")) {
+            try { thumb = vm.attachmentFiles.thumbnail { vm.attachmentFiles.disk.file(row.sender, row.id).inputStream() } }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
+        }
+    }
+    fun act(block: suspend () -> Unit) {
+        if (working) return
+        working = true
+        scope.launch {
+            try { block() }
+            catch (e: CancellationException) { throw e }
+            catch (e: IllegalArgumentException) { onError(e.message ?: "This attachment is unavailable.") }
+            catch (_: Exception) { onError("Could not update the attachment.") }
+            finally { working = false }
+        }
+    }
+    val outgoing = row.sender == row.owner
+    Column(Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        thumb?.let { Image(it.asImageBitmap(), contentDescription = "Attachment image preview", modifier = Modifier.heightIn(max = 144.dp)) }
+        if (!outgoing && row.state == "OFFERED") Text("Attachment from $senderName")
+        Text("${row.name} · ${attachmentSize(row.size.toLong())}")
+        Text(row.mime, style = MaterialTheme.typography.labelSmall)
+        Text(when (row.state) {
+            "OFFERED" -> if (outgoing) "Queued offer" else "Awaiting your decision"
+            "AWAITING" -> "Awaiting acceptance"
+            "ACCEPTED" -> if (row.size > AttachmentPolicy.BLE_LIMIT) "Accepted · waiting for Wi-Fi Direct" else "Accepted · waiting for transfer"
+            "TRANSFERRING" -> if (row.progress == row.size && !outgoing) "Verifying" else "Transferring · ${row.progress * 100L / row.size}%"
+            "RETRY" -> "Transfer interrupted · retry required"
+            "DELIVERED" -> if (outgoing) "Delivered" else "Verified and saved"
+            "REJECTED" -> "Rejected"
+            "CANCELLED" -> "Canceled"
+            else -> "Attachment unavailable"
+        }, style = MaterialTheme.typography.labelMedium)
+        if (row.archived) Text("This backup contains attachment details only. The file is unavailable.")
+        else {
+            if (row.state == "TRANSFERRING") LinearProgressIndicator(progress = { row.progress.toFloat() / row.size }, modifier = Modifier.width(160.dp))
+            Row {
+                if (!outgoing && row.state in setOf("OFFERED", "RETRY")) {
+                    TextButton(enabled = trusted && !working, onClick = { act { vm.attachments.accept(row) } }) { Text(if (row.state == "RETRY") "Accept again" else "Accept") }
+                    TextButton(enabled = !working, onClick = { act { vm.attachments.cancel(row, reject = true) } }) { Text("Reject") }
+                } else if (outgoing && row.state == "RETRY") {
+                    TextButton(enabled = trusted && !working, onClick = { act { vm.attachments.retry(row) } }) { Text("Retry") }
+                }
+                if (row.state in setOf("ACCEPTED", "TRANSFERRING", "AWAITING") || outgoing && row.state in setOf("OFFERED", "RETRY")) {
+                    TextButton(enabled = !working, onClick = { act { vm.attachments.cancel(row, reject = false) } }) { Text("Cancel attachment") }
+                }
+                if (row.available && (outgoing || row.state == "DELIVERED")) TextButton(onClick = { export.launch(row.name) }) { Text("Save file") }
+            }
+        }
+    }
+}
+
+private fun attachmentSize(size: Long) = when {
+    size >= 1024 * 1024 -> "${size / 1024 / 1024} MiB (${java.text.NumberFormat.getIntegerInstance().format(size)} bytes)"
+    else -> "${java.text.NumberFormat.getIntegerInstance().format(size)} bytes"
+}

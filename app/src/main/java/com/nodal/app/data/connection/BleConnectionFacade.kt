@@ -35,6 +35,9 @@ internal class BleConnectionFacade(
     private val coordinator = ConnectionCoordinator(scope, localIdentity)
     val state: StateFlow<ConnectionState> = coordinator.state
     fun messagingReceiver(receiver: (UUID, MessageEnvelope) -> Unit) { coordinator.onMessage = receiver }
+    fun attachmentReceiver(receiver: (UUID, com.nodal.app.domain.messaging.AttachmentFrame) -> Unit) { coordinator.onAttachment = receiver }
+    fun transmitAttachment(session: UUID, frame: com.nodal.app.domain.messaging.AttachmentFrame, done: (Boolean) -> Unit) =
+        coordinator.transmitAttachment(session, frame, done)
     fun syncProfile() = coordinator.syncProfile()
     fun transmit(session: UUID, envelope: MessageEnvelope, completed: (Boolean) -> Unit) =
         coordinator.transmitMessage(session, envelope, completed)
@@ -197,7 +200,7 @@ internal class BleConnectionFacade(
             authenticated = { peer ->
                 if (coordinator.owns(secure)) {
                     val verified = SessionTrust(peer.id, peer.fingerprint, config.trust.read(peer.id), config.trust,
-                        peer.contactsProtocol, peer.wifiHandoffProtocol, peer.deletionProtocol)
+                        peer.contactsProtocol, peer.wifiHandoffProtocol, peer.deletionProtocol, peer.attachmentProtocol)
                     if (coordinator.owns(secure)) {
                         when {
                             peer.id in revoking || coordinator.contactRemovalPending(peer.id) || verified.keyConflict || localId == peer.id ||

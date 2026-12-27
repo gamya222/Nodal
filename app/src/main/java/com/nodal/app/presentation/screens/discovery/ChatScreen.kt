@@ -37,6 +37,11 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
     val rows by remember(conversation.owner, conversation.peer, limit) {
         vm.messages.history(conversation.owner, conversation.peer, limit)
     }.collectAsStateWithLifecycle(emptyList())
+    val attachmentRows by remember(conversation.owner, conversation.peer) {
+        vm.messages.attachments(conversation.owner, conversation.peer)
+    }.collectAsStateWithLifecycle(emptyList())
+    val attachmentByKey = remember(attachmentRows) { attachmentRows.associateBy { it.sender to it.id } }
+    val attachmentError by vm.attachments.error.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     LaunchedEffect(rows.firstOrNull()?.seq) { if (rows.isNotEmpty()) list.scrollToItem(0) }
     var draft by rememberSaveable(conversation.peer) { mutableStateOf("") }
@@ -71,6 +76,7 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
             try {
                 val ok = if (everyone) vm.delivery.deleteForEveryone(conversation.owner, conversation.peer, id, ::sendTime)
                 else vm.delivery.deleteForMe(conversation.owner, conversation.peer, sender, id)
+                if (ok && attachmentByKey[sender to id] != null) vm.attachments.deleted(sender, id)
                 error = if (ok) null else "This message can no longer be deleted with that action."
                 if (ok && !everyone) notice = "Message deleted for you."
             } catch (e: CancellationException) {
@@ -113,6 +119,7 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true) {
             items(rows, key = { it.seq }) { row ->
                 val outgoing = row.sender == conversation.owner
+                val attachment = attachmentByKey[row.sender to row.id]
                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start) {
                     Box {
                         val key = "${row.sender}:${row.id}"
@@ -121,7 +128,7 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
                             color = if (outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
                             modifier = Modifier.combinedClickable(onClick = openActions,
                                 onLongClickLabel = "Message actions", onLongClick = openActions)) {
-                            Text(if (row.deletion == null) row.body else "Message deleted", Modifier.padding(10.dp))
+                            Text(if (row.deletion != null) "Message deleted" else if (attachment != null) "Attachment" else row.body, Modifier.padding(10.dp))
                         }
                         MessageActionsMenu(
                             expanded = menu == key,
@@ -131,9 +138,12 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
                             deleteRemotely = { menu = null; confirm = row.id },
                         )
                     }
+                    if (attachment != null && row.deletion == null) {
+                        AttachmentMessage(vm, attachment, contact?.name ?: conversation.name, trustedPin != null) { error = it }
+                    }
                     Text(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.stored)),
                         style = MaterialTheme.typography.labelSmall)
-                    if (outgoing) Text(when (row.deletion) {
+                    if (outgoing && (attachment == null || row.deletion != null)) Text(when (row.deletion) {
                         "CONFIRMED" -> "Deletion confirmed"
                         "CANCELED" -> "Canceled before sending"
                         "UNCONFIRMED", "REJECTED" -> "Unable to confirm deletion"
@@ -157,9 +167,12 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
             if (rows.size == limit) item { TextButton(onClick = { limit += 50 }) { Text("Older messages") } }
         }
         notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        (error ?: deliveryError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        (error ?: attachmentError ?: deliveryError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (attachmentRows.any { !it.archived && it.size > com.nodal.app.domain.messaging.AttachmentPolicy.BLE_LIMIT &&
+                it.state !in setOf("DELIVERED", "REJECTED", "CANCELLED") }) AttachmentWifiPermissions(vm)
         val bytes = draft.encodeToByteArray().size
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AttachmentPicker(vm, conversation, trustedPin != null && (!online || connection.attachmentSupported), ::sendTime)
             OutlinedTextField(draft, { draft = it }, Modifier.weight(1f), enabled = !saving,
                 label = { Text("Message") }, maxLines = 4, isError = bytes > MessageEnvelope.MAX_TEXT,
                 supportingText = { Text("$bytes / ${MessageEnvelope.MAX_TEXT} UTF-8 bytes") })

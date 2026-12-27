@@ -85,6 +85,7 @@ internal fun BackupScreen(vm: BackupViewModel, hasProfile: Boolean, close: () ->
                 Text(if (hasProfile) "Restore Backup" else "Restore Identity & Chats")
             }
             Text("Use a .nodalbackup file. Nodal cannot recover a forgotten backup password.")
+            Text("Backups keep attachment names, sizes, integrity hashes and delivery history. Attachment files are excluded. Save important files outside Nodal before restoring a backup.")
         }
     }
     if (state.configure) {
@@ -101,8 +102,8 @@ internal fun BackupScreen(vm: BackupViewModel, hasProfile: Boolean, close: () ->
             onDismissRequest = { vm.selectSource(null) },
             title = { Text(if (hasProfile) "Replace local data?" else "Restore this backup?") },
             text = { Text(if (hasProfile)
-                "This replaces your current profile, contacts, and chat history. Contacts will need fresh approval."
-                else "Your Nodal ID and chats will be restored. Contacts will need fresh approval.") },
+                "This replaces your current profile, contacts, and chat history. Attachment files are excluded. Save any files you need before restoring. Contacts will need fresh approval."
+                else "Your Nodal ID and chats will be restored. Attachment files are excluded. Contacts will need fresh approval.") },
             confirmButton = { TextButton(onClick = { vm.restore(hasProfile, stop) }) {
                 Text(if (hasProfile) "Replace and restore" else "Restore")
             } },

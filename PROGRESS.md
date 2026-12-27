@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 8 — Contacts, foreground trusted reconnection, and profile synchronization. The core two-phone checks and explicit BLE-to-Wi-Fi Direct switch passed on the isolated installations. Activity recreation, three-device scheduling, and physical emoji delivery are still unverified.
+Phase 11 — Selective attachment transfers. The synchronized Phase 10 baseline has recorded physical acceptance. Phase 11 physical acceptance is pending.
 
 Room persists history and queued messages. On two phones, bidirectional BLE delivery worked offline, and a queued message survived relaunch and delivered after fresh approval. Both phones kept the header, Send button and latest message visible when opening and closing the keyboard.
 
@@ -82,3 +82,11 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 - Room 3→4 preserves history and queues while adding body-free deletion records. Authenticated deletion resumes on the matching trusted peer and uses the existing BLE and explicitly selected Wi-Fi Direct links.
 - Backup payload schema 2 includes deletion state and still reads Phase 9 backups. Restoring the same local identity preserves deletions it already knows about.
 - Physical acceptance passed on the Oppo CPH2363 and Samsung SM-M115F, including offline BLE synchronization, queued cancellation, isolated backup restore, and authenticated deletion over explicitly selected Wi-Fi Direct. See [Phase 10 physical acceptance](docs/TESTING.md#phase-10-physical-acceptance).
+
+## Phase 11
+
+- Chat offers files picked through Android's photo and document pickers. Preview stays local, recipients explicitly accept or reject, and verified files can be exported with Android's Save picker.
+- Files through 32 KiB can use BLE. Larger files through 25 MiB use an existing authenticated Wi-Fi Direct session or the consent-driven handoff. Attachment sessions opened over Wi-Fi Direct return to BLE after the 60-second idle lease.
+- Bounded TLS attachment frames carry a stable transfer and message ID. The receiver checks offsets, byte count and SHA-256, publishes the app-private file, and commits Room state before acknowledging delivery. Interrupted files restart from zero.
+- Room 4→5 adds attachment records alongside existing message IDs and deletion markers. Backup payload schema 3 preserves metadata and delivery state without file contents. The backup and restore screens explain this limit.
+- The targeted JVM run passed all 50 tests. The host SQLite 4→5 migration check, incremental debug and instrumentation APK builds, and lint passed. Lint reported 0 errors and 12 warnings. Device execution is pending. See [attachment test results](docs/TESTING.md#phase-11-attachments).

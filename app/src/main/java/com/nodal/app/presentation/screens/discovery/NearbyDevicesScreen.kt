@@ -1,6 +1,10 @@
 package com.nodal.app.presentation.screens.discovery
 
 import com.nodal.app.data.messaging.Messages
+import com.nodal.app.data.messaging.AttachmentFiles
+import com.nodal.app.domain.messaging.AttachmentTransfers
+import com.nodal.app.domain.messaging.AttachmentPolicy
+import com.nodal.app.domain.messaging.AttachmentWifiLease
 import com.nodal.app.domain.messaging.DeliveryCoordinator
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -76,6 +80,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
@@ -89,6 +95,7 @@ import com.nodal.app.domain.connection.TransportPolicy
 @HiltViewModel
 internal class NearbyDevicesViewModel @Inject constructor(
     val messages: Messages,
+    val attachmentFiles: AttachmentFiles,
     private val radio: AndroidDiscoveryRadio,
     private val server: NodalGattControlServer,
     client: AndroidGattControlClient,
@@ -114,10 +121,15 @@ internal class NearbyDevicesViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     val delivery = DeliveryCoordinator(viewModelScope, messages, { localIdentity?.deviceId }, connection.state, connection::transmit,
         onWriteTimeout = connection::messageWriteTimedOut,
-        trustedPin = { id -> peerTrust.read(id)?.takeUnless { it.revoked }?.fingerprint })
+        trustedPin = { id -> peerTrust.read(id)?.takeUnless { it.revoked }?.fingerprint },
+        textAllowed = { it.transport != TransportKind.WIFI_DIRECT || !attachmentOwnedWifi })
+    val attachments = AttachmentTransfers(viewModelScope, messages, attachmentFiles.disk, { localIdentity?.deviceId }, connection.state,
+        { id -> peerTrust.read(id)?.takeUnless { it.revoked }?.fingerprint }, connection::transmitAttachment,
+        ::prepareAttachmentWifi, ::connectAttachmentWifi, ::useAttachmentWifi, ::finishAttachmentWifi)
     init {
         connection.setForeground(false)
         connection.messagingReceiver(delivery::receive)
+        connection.attachmentReceiver(attachments::receive)
         connection.prepareIncomingWifiSwitch = wifi::prepareIncomingHandoff
         connection.enableIncomingWifiSwitch = wifi::enableIncomingHandoff
         connection.wifiSwitchFailed = ::wifiSwitchFailed
@@ -146,6 +158,9 @@ internal class NearbyDevicesViewModel @Inject constructor(
     private var wifiRecovery: UUID? = null
     private var wifiRecoveryUntil = 0L
     private var discoveryLease: Long? = null
+    private var attachmentOwnedWifi = false
+    private val attachmentWifi = AttachmentWifiLease(SystemClock::elapsedRealtime)
+    private var attachmentWifiIdle: Job? = null
 
     private fun ownDiscoveryHint(): Long = discoveryLease ?: tokens.sessionStarted().also { discoveryLease = it }
     private var selection: Job? = null
@@ -166,7 +181,12 @@ internal class NearbyDevicesViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            wifiState.collect { if (!it.active) releaseDiscoveryHint() }
+            wifiState.collect { if (!it.active) {
+                releaseDiscoveryHint()
+                attachmentOwnedWifi = false
+                attachmentWifi.clear()
+                attachmentWifiIdle?.cancel()
+            } }
         }
         viewModelScope.launch {
             connection.state.collect { current ->
@@ -227,7 +247,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
     private suspend fun runAutomaticDiscovery() {
         val recovery = wifiRecovery?.takeIf { SystemClock.elapsedRealtime() < wifiRecoveryUntil }
         if (!automatic || (addingContact && recovery == null) || connection.switchingWifi ||
-            selection?.isActive == true || issue != null || wifiState.value.active || localIdentity == null) return
+            selection?.isActive == true || issue != null || wifiState.value.active || localIdentity == null || attachments.busy) return
         val trusted = contacts.value.values.filterNot { it.revoked }
         val current = connection.state.value
         if (trusted.isEmpty() || current.finishing) return
@@ -405,6 +425,62 @@ internal class NearbyDevicesViewModel @Inject constructor(
             connection.state.value.phase !in idlePhases && connection.state.value.transport != TransportKind.BLE) return
         wifi.start(viewModelScope, connection.wifiListener, ownDiscoveryHint())
     }
+
+    private fun prepareAttachmentWifi(peer: UUID, id: UUID): Long? {
+        val current = connection.state.value
+        if (!foreground || current.transport != TransportKind.BLE || current.messagingSession == null ||
+            current.peer?.deviceId != peer || wifi.unavailable() != null) return null
+        val hint = ownDiscoveryHint()
+        if (!wifiState.value.active) {
+            wifi.start(viewModelScope, connection.wifiListener, hint)
+        }
+        attachmentOwnedWifi = true
+        if (!wifiState.value.active) {
+            attachmentOwnedWifi = false
+            releaseDiscoveryHint()
+            return null
+        }
+        useAttachmentWifi(peer, id)
+        return hint
+    }
+
+    private suspend fun connectAttachmentWifi(peer: UUID, id: UUID, hint: Long): Boolean {
+        if (prepareAttachmentWifi(peer, id) == null) return false
+        var connected = false
+        try {
+            val endpoint = withTimeoutOrNull(24_000) {
+                wifiState.map { state -> state.peers.singleOrNull { it.recoveryHint == hint } }.filterNotNull().first()
+            } ?: return false
+            if (!connection.prepareWifiSwitch(peer) || !foreground) return false
+            begin(TransportEndpoint(TransportKind.WIFI_DIRECT, endpoint.id), peer)
+            connected = withTimeoutOrNull(35_000) {
+                connection.state.first { it.phase == ConnectionPhase.FAILED ||
+                    (it.transport == TransportKind.WIFI_DIRECT && it.messagingSession != null && it.peer?.deviceId == peer) }
+            }?.let { it.messagingSession != null && it.transport == TransportKind.WIFI_DIRECT } == true
+            return connected
+        } finally {
+            if (!connected) {
+                if (connection.switchingWifi) connection.cancelWifiSwitch("Attachment Wi-Fi Direct setup ended")
+                finishAttachmentWifi(id)
+                if (attachmentOwnedWifi && !attachmentWifi.active) wifi.stop("Attachment Wi-Fi Direct setup ended")
+            }
+        }
+    }
+
+    private fun useAttachmentWifi(peer: UUID, id: UUID) {
+        if (connection.state.value.peer?.deviceId != peer) return
+        attachmentWifiIdle?.cancel()
+        attachmentWifi.use(id)
+    }
+
+    private fun finishAttachmentWifi(id: UUID) {
+        if (!attachmentWifi.finish(id)) return
+        attachmentWifiIdle?.cancel()
+        attachmentWifiIdle = viewModelScope.launch {
+            delay(AttachmentPolicy.WIFI_IDLE_MS)
+            if (attachmentWifi.expired() && wifiState.value.active) wifi.stop("Wi-Fi Direct attachment session is idle")
+        }
+    }
     fun requestWifi(peer: Long) = requestEndpoint(TransportEndpoint(TransportKind.WIFI_DIRECT, peer))
     fun stopWifi() = wifi.stop()
 
@@ -419,6 +495,9 @@ internal class NearbyDevicesViewModel @Inject constructor(
         automaticWork = null
         nextScan = 0
         wifiRecovery = null
+        attachmentWifiIdle?.cancel()
+        attachmentWifi.clear()
+        attachmentOwnedWifi = false
         cancelSelection()
         session.stop()
         connection.setForeground(false)
@@ -446,6 +525,7 @@ internal class NearbyDevicesViewModel @Inject constructor(
 
     suspend fun stopForRestore() {
         leave()
+        attachments.stop()
         val jobs = viewModelScope.coroutineContext[kotlinx.coroutines.Job]?.children?.toList().orEmpty()
         jobs.forEach { it.cancel() }
         jobs.forEach { it.join() }

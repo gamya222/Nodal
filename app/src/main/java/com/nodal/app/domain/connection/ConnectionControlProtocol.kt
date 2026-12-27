@@ -14,7 +14,7 @@ internal object ConnectionControlProtocol {
     enum class Type(val wire: Int) {
         REQUEST(1), ACCEPT(2), REJECT(3), IDENTITY(4), COMPLETE(5), CANCEL(6), DISCONNECT(7), TEXT_MESSAGE(8), DELIVERY_ACK(9),
         TLS(10), TRUST_READY(11), TRUSTED_REQUEST(12), PROFILE(13), CONTACT_REMOVED(14),
-        WIFI_PREPARE(15), WIFI_PREPARED(16), WIFI_REPLACEMENT(17), DELETE_MESSAGE(18), DELETE_ACK(19), DELETE_REJECT(20);
+        WIFI_PREPARE(15), WIFI_PREPARED(16), WIFI_REPLACEMENT(17), DELETE_MESSAGE(18), DELETE_ACK(19), DELETE_REJECT(20), ATTACHMENT(21);
         companion object { fun fromWire(value: Int) = entries.firstOrNull { it.wire == value } }
     }
 

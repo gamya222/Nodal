@@ -8,6 +8,7 @@ import com.nodal.app.domain.messaging.MessageEnvelope
 import com.nodal.app.domain.messaging.DeletionFrame
 import com.nodal.app.domain.messaging.DeletionWindow
 import com.nodal.app.domain.messaging.SendTime
+import com.nodal.app.domain.messaging.AttachmentInfo
 import com.nodal.app.data.backup.preserveDeletions
 import com.nodal.app.data.backup.BackupHistory
 import com.nodal.app.data.backup.BackupSnapshotCodec
@@ -61,8 +62,58 @@ internal data class PendingBackupRestore(
     val contacts: ByteArray,
 )
 
+@Entity(primaryKeys = ["sender", "id"], indices = [Index(value = ["owner", "peer"])])
+internal data class AttachmentRecord(
+    val sender: String, val id: String, val owner: String, val peer: String,
+    val name: String, val mime: String, val size: Int, val hash: String,
+    val state: String, val progress: Int = 0, val available: Boolean = false, val archived: Boolean = false,
+) {
+    val info get() = AttachmentInfo(name, mime, size, hash)
+}
+
 @Dao
 internal abstract class Messages {
+    @Insert(onConflict = OnConflictStrategy.ABORT) abstract suspend fun insertAttachment(record: AttachmentRecord)
+    @Query("SELECT * FROM AttachmentRecord WHERE owner=:owner AND peer=:peer")
+    abstract fun attachments(owner: String, peer: String): Flow<List<AttachmentRecord>>
+    @Query("SELECT * FROM AttachmentRecord WHERE sender=:sender AND id=:id")
+    abstract suspend fun attachment(sender: String, id: String): AttachmentRecord?
+    @Query("SELECT * FROM AttachmentRecord WHERE owner=:owner ORDER BY sender,id LIMIT :limit")
+    abstract suspend fun backupAttachments(owner: String, limit: Int): List<AttachmentRecord>
+    @Query("SELECT * FROM AttachmentRecord WHERE available=1")
+    abstract suspend fun availableAttachments(): List<AttachmentRecord>
+    @Query("SELECT sender || '-' || id FROM AttachmentRecord WHERE available=1 ORDER BY sender,id")
+    abstract fun availableAttachmentKeys(): Flow<List<String>>
+    @Query("SELECT COUNT(*) FROM AttachmentRecord WHERE sender=:sender AND owner=:owner AND archived=0 AND state IN ('OFFERED','AWAITING','ACCEPTED','TRANSFERRING','RETRY')")
+    abstract suspend fun pendingAttachmentCount(owner: String, sender: String): Int
+    @Query("""UPDATE AttachmentRecord SET state=:state, progress=:progress, available=:available
+        WHERE sender=:sender AND id=:id AND state=:expected AND archived=0 AND EXISTS
+        (SELECT 1 FROM ChatMessage m WHERE m.sender=:sender AND m.id=:id AND m.deletion IS NULL AND m.hidden=0)""")
+    abstract suspend fun changeAttachment(sender: String, id: String, expected: String, state: String, progress: Int, available: Boolean): Int
+    @Query("DELETE FROM AttachmentRecord WHERE sender=:sender AND id=:id")
+    abstract suspend fun eraseAttachment(sender: String, id: String)
+    @Query("UPDATE AttachmentRecord SET state='ACCEPTED', progress=0 WHERE owner=:owner AND sender!=owner AND archived=0 AND state='TRANSFERRING'")
+    abstract suspend fun restartReceivingAttachments(owner: String)
+    @Query("UPDATE AttachmentRecord SET state='RETRY', progress=0 WHERE owner=:owner AND sender=owner AND archived=0 AND state IN ('ACCEPTED','TRANSFERRING')")
+    abstract suspend fun restartSendingAttachments(owner: String)
+    @Query("UPDATE ChatMessage SET attempts=MAX(attempts,1) WHERE sender=:sender AND id=:id AND deletion IS NULL")
+    abstract suspend fun markAttachmentOffered(sender: String, id: String): Int
+    @Query("DELETE FROM AttachmentRecord") abstract suspend fun deleteAttachments()
+
+    @Transaction open suspend fun createAttachment(conversation: Conversation, message: ChatMessage, record: AttachmentRecord): Boolean {
+        require(message.owner == conversation.owner && message.peer == conversation.peer && record.owner == message.owner &&
+            record.peer == message.peer && record.sender == message.sender && record.id == message.id && record.info.valid())
+        if (pendingAttachmentCount(message.owner, message.sender) >= 16) return false
+        remember(conversation)
+        if (insert(message) == -1L) return false
+        insertAttachment(record)
+        return true
+    }
+
+    @Transaction open suspend fun markAttachmentOffer(record: AttachmentRecord): Boolean =
+        changeAttachment(record.sender, record.id, record.state, "AWAITING", 0, record.available) == 1 &&
+            markAttachmentOffered(record.sender, record.id) == 1
+
     @Upsert abstract suspend fun remember(conversation: Conversation)
     @Query("SELECT * FROM Conversation WHERE owner=:owner ORDER BY name,peer")
     abstract fun conversations(owner: String): Flow<List<Conversation>>
@@ -103,7 +154,7 @@ internal abstract class Messages {
     abstract suspend fun interrupted(owner: String, peer: String)
     @Query("SELECT status FROM ChatMessage WHERE seq=:seq")
     abstract fun status(seq: Long): Flow<String?>
-    @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND deletion IS NULL AND status!='DELIVERED'")
+    @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND deletion IS NULL AND status IN ('QUEUED','SENDING','SENT','RETRY_REQUIRED')")
     abstract suspend fun acknowledge(local: String, peer: String, id: String)
 
     @Query("""
@@ -112,6 +163,8 @@ internal abstract class Messages {
         ORDER BY CASE WHEN deletion='PENDING' THEN 0 ELSE 1 END, seq LIMIT 1
     """)
     abstract fun nextWork(owner: String, peer: String, pin: String?): Flow<ChatMessage?>
+    @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND sender=:owner AND deletion='PENDING' AND peerPin=:pin ORDER BY seq LIMIT 1")
+    abstract fun nextDeletion(owner: String, peer: String, pin: String?): Flow<ChatMessage?>
 
     @Query("UPDATE ChatMessage SET status='SENDING', attempts=attempts+1, peerPin=COALESCE(peerPin,:pin) WHERE seq=:seq AND status='QUEUED'")
     abstract suspend fun claimSend(seq: Long, pin: String?): Int
@@ -138,20 +191,25 @@ internal abstract class Messages {
     """)
     abstract suspend fun rejectDeletion(owner: String, peer: String, id: String, created: Long, pin: String)
     @Query("UPDATE ChatMessage SET body='', status='DELETED', deletion=:state, hidden=:hidden, peerPin=:pin, sendElapsed=NULL, sendBoot=NULL WHERE seq=:seq")
-    abstract suspend fun erase(seq: Long, state: String, hidden: Boolean, pin: String?)
+    abstract suspend fun eraseRow(seq: Long, state: String, hidden: Boolean, pin: String?)
+
+    private suspend fun erase(row: ChatMessage, state: String, hidden: Boolean, pin: String?) {
+        eraseRow(row.seq, state, hidden, pin)
+        eraseAttachment(row.sender, row.id)
+    }
     @Query("SELECT COUNT(*) FROM ChatMessage WHERE owner=:owner AND peer=:peer AND deletion='EARLY'")
     abstract suspend fun earlyDeletions(owner: String, peer: String): Int
 
     @Transaction open suspend fun deleteForMe(owner: String, peer: String, sender: String, id: String): Boolean {
         val row = selectedMessage(owner, peer, sender, id) ?: return false
-        erase(row.seq, row.deletion ?: "LOCAL", true, row.peerPin)
+        erase(row, row.deletion ?: "LOCAL", true, row.peerPin)
         return true
     }
 
     @Transaction open suspend fun deleteForEveryone(owner: String, peer: String, id: String, now: SendTime, pin: String?): Boolean {
         val row = selectedMessage(owner, peer, owner, id) ?: return false
         if (!row.canDeleteForEveryone(now, pin)) return false
-        erase(row.seq, if (row.attempts == 0) "CANCELED" else "PENDING", false, row.peerPin ?: pin)
+        erase(row, if (row.attempts == 0) "CANCELED" else "PENDING", false, row.peerPin ?: pin)
         return true
     }
 
@@ -165,7 +223,7 @@ internal abstract class Messages {
         if (row != null) {
             if (row.owner != local || row.peer != sender || row.recipient != local ||
                 row.created != request.created || row.peerPin != fingerprint) return false
-            if (row.deletion !in setOf("EARLY", "REMOTE")) erase(row.seq, "REMOTE", row.hidden, fingerprint)
+            if (row.deletion !in setOf("EARLY", "REMOTE")) erase(row, "REMOTE", row.hidden, fingerprint)
             return true
         }
         if (find(local, id) != null || earlyDeletions(local, sender) >= 128) return false
@@ -187,6 +245,7 @@ internal abstract class Messages {
         backupConversations(owner, BackupSnapshotCodec.MAX_PEERS + 1),
         backupMessages(owner, BackupSnapshotCodec.MAX_MESSAGES + 1),
         backupMarkers(owner, BackupSnapshotCodec.MAX_PEERS + 1),
+        backupAttachments(owner, BackupSnapshotCodec.MAX_MESSAGES + 1),
     )
     @Query("SELECT * FROM PendingBackupRestore WHERE slot=1")
     abstract suspend fun pendingRestore(): PendingBackupRestore?
@@ -211,6 +270,7 @@ internal abstract class Messages {
                 backupConversations(owner, BackupSnapshotCodec.MAX_PEERS + 1))
         } else history
         deleteReadMarkers()
+        deleteAttachments()
         deleteMessages()
         deleteConversations()
         restoreConversations(replacement.conversations)
@@ -219,6 +279,10 @@ internal abstract class Messages {
                 sendElapsed = null, sendBoot = null)
         })
         restoreReadMarkers(replacement.markers)
+        val liveKeys = replacement.messages.filter { it.deletion == null }.mapTo(hashSetOf()) { it.sender to it.id }
+        replacement.attachments.filter { (it.sender to it.id) in liveKeys }.forEach {
+            insertAttachment(it.copy(available = false, archived = true))
+        }
         persistMetadata()
         finishRestore()
     }
@@ -242,14 +306,16 @@ internal abstract class Messages {
             body = body, created = envelope.created, stored = System.currentTimeMillis(), status = "RECEIVED", peerPin = fingerprint)
         if (insert(row) != -1L) return true
         val previous = find(sender, id) ?: return false
+        if (previous.status == "ATTACHMENT") return false
         if (previous.owner != local || previous.peer != sender || previous.recipient != local ||
             previous.created != envelope.created || (previous.peerPin != null && previous.peerPin != fingerprint)) return false
-        if (previous.deletion == "EARLY") erase(previous.seq, "REMOTE", previous.hidden, previous.peerPin)
+        if (previous.deletion == "EARLY") erase(previous, "REMOTE", previous.hidden, previous.peerPin)
         return previous.deletion != null || previous.body == body
     }
 }
 
-@Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class, PendingBackupRestore::class], version = 4, exportSchema = true)
+@Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class, PendingBackupRestore::class,
+    AttachmentRecord::class], version = 5, exportSchema = true)
 internal abstract class MessageDatabase : RoomDatabase() { abstract fun messages(): Messages }
 
 internal val messageMigration1To2 = object : Migration(1, 2) {
@@ -275,12 +341,19 @@ internal val messageMigration3To4 = object : Migration(3, 4) {
     }
 }
 
+internal val messageMigration4To5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS AttachmentRecord (sender TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, peer TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL, available INTEGER NOT NULL, archived INTEGER NOT NULL, PRIMARY KEY(sender,id))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_AttachmentRecord_owner_peer ON AttachmentRecord(owner,peer)")
+    }
+}
+
 @Module
 @InstallIn(SingletonComponent::class)
 internal object MessageModule {
     @Provides @Singleton fun messages(@ApplicationContext context: Context): Messages =
         Room.databaseBuilder(context, MessageDatabase::class.java, "nodal-messages.db")
-            .addMigrations(messageMigration1To2, messageMigration2To3, messageMigration3To4)
+            .addMigrations(messageMigration1To2, messageMigration2To3, messageMigration3To4, messageMigration4To5)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                     db.execSQL("UPDATE ChatMessage SET status='QUEUED' WHERE status IN ('SENDING','SENT')")

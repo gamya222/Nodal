@@ -1,6 +1,7 @@
 package com.nodal.app.data.backup
 
 import com.nodal.app.data.messaging.ChatMessage
+import com.nodal.app.data.messaging.AttachmentRecord
 import com.nodal.app.data.messaging.Conversation
 import com.nodal.app.data.messaging.ConversationRead
 import com.nodal.app.domain.connection.PeerTrust
@@ -22,6 +23,18 @@ class BackupSnapshotTest {
         local.toString(), peer.toString(), "A queued message", 100, 200, "QUEUED")
     private val snapshot = BackupSnapshot(profile, listOf(contact),
         BackupHistory(listOf(conversation), listOf(message), listOf(ConversationRead(local.toString(), peer.toString(), 1))))
+
+    @Test fun attachmentBackupKeepsMetadataAndDeliveryWithoutPretendingTheFileWasRestored() {
+        val row = message.copy(body = "Attachment: a.txt", status = "ATTACHMENT", attempts = 1, peerPin = contact.fingerprint)
+        val attachment = AttachmentRecord(row.sender, row.id, row.owner, row.peer, "a.txt", "text/plain", 11,
+            "e".repeat(64), "DELIVERED", 11, available = true)
+        val encoded = BackupSnapshotCodec.encode(snapshot.copy(history = snapshot.history.copy(messages = listOf(row), attachments = listOf(attachment))))
+        val restored = BackupSnapshotCodec.decode(encoded)
+        assertEquals(row, restored.history.messages.single())
+        assertEquals(attachment.copy(available = false, archived = true), restored.history.attachments.single())
+        val oldSchema = BackupContainer.DELETION_SCHEMA
+        assertEquals(snapshot, BackupSnapshotCodec.decode(BackupSnapshotCodec.encode(snapshot, oldSchema), oldSchema))
+    }
 
     @Test fun authenticatedSnapshotPreservesIdentityHistoryQueueAndRevocations() {
         val password = "some backup passphrase".toCharArray()

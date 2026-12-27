@@ -40,6 +40,7 @@ internal class TlsControlLink(
     private val offerContactsProtocol: Boolean = true,
     private val offerWifiHandoff: Boolean = true,
     private val offerDeletion: Boolean = offerWifiHandoff,
+    private val offerAttachments: Boolean = offerDeletion,
 ) : ConnectionTransport {
     private sealed interface Event {
         class Wire(val bytes: ByteArray) : Event
@@ -62,6 +63,7 @@ internal class TlsControlLink(
                     if (offerContactsProtocol) {
                         sslParameters = sslParameters.apply {
                             applicationProtocols = when {
+                                offerWifiHandoff && offerDeletion && offerAttachments -> arrayOf("nodal-contacts/4", "nodal-contacts/3", "nodal-contacts/2", "nodal-contacts/1")
                                 offerWifiHandoff && offerDeletion -> arrayOf("nodal-contacts/3", "nodal-contacts/2", "nodal-contacts/1")
                                 offerWifiHandoff -> arrayOf("nodal-contacts/2", "nodal-contacts/1")
                                 else -> arrayOf("nodal-contacts/1")
@@ -136,9 +138,10 @@ internal class TlsControlLink(
                         if (!ready) {
                             val leaf = engine.session.peerCertificates.single() as X509Certificate
                             val protocol = engine.applicationProtocol
-                            val peer = tlsPeer(leaf).copy(contactsProtocol = protocol in setOf("nodal-contacts/1", "nodal-contacts/2", "nodal-contacts/3"),
-                                wifiHandoffProtocol = protocol in setOf("nodal-contacts/2", "nodal-contacts/3"),
-                                deletionProtocol = protocol == "nodal-contacts/3")
+                            val peer = tlsPeer(leaf).copy(contactsProtocol = protocol in setOf("nodal-contacts/1", "nodal-contacts/2", "nodal-contacts/3", "nodal-contacts/4"),
+                                wifiHandoffProtocol = protocol in setOf("nodal-contacts/2", "nodal-contacts/3", "nodal-contacts/4"),
+                                deletionProtocol = protocol in setOf("nodal-contacts/3", "nodal-contacts/4"),
+                                attachmentProtocol = protocol == "nodal-contacts/4")
                             withContext(foreground) {
                                 if (!closed) {
                                     ready = true

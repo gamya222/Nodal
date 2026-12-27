@@ -3,6 +3,7 @@ package com.nodal.app.domain.connection
 import com.nodal.app.domain.model.DeviceIdentity
 import com.nodal.app.domain.messaging.MessageEnvelope
 import com.nodal.app.domain.messaging.DeletionFrame
+import com.nodal.app.domain.messaging.AttachmentFrame
 import com.nodal.app.domain.usecase.UsernameValidation
 import com.nodal.app.domain.usecase.UsernameValidator
 import java.nio.ByteBuffer
@@ -21,7 +22,7 @@ internal enum class ConnectionPhase { DISCONNECTED, CONNECTING, PREPARING, OUTGO
 internal data class PeerIdentity(val deviceId: UUID, val username: String)
 internal enum class SessionAuthentication { NONE, AUTHENTICATING, FIRST_CONTACT, TRUSTED_KEY, AUTHENTICATED }
 internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null, val finishing: Boolean = false, val messagingSession: UUID? = null, val transport: TransportKind? = null, val authentication: SessionAuthentication = SessionAuthentication.NONE,
-    val peerFingerprint: String? = null, val deletionSupported: Boolean = false)
+    val peerFingerprint: String? = null, val deletionSupported: Boolean = false, val attachmentSupported: Boolean = false)
 internal interface ConnectionTransport : AutoCloseable {
     fun send(frame: ByteArray): Boolean
     fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean =
@@ -55,10 +56,20 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     private fun publish(next: ConnectionState) {
         val authenticated = trust?.takeIf { next.messagingSession != null && authentication == SessionAuthentication.AUTHENTICATED }
         mutable.value = next.copy(transport = kind, authentication = authentication,
-            peerFingerprint = authenticated?.fingerprint, deletionSupported = authenticated?.deletionProtocol == true)
+            peerFingerprint = authenticated?.fingerprint, deletionSupported = authenticated?.deletionProtocol == true,
+            attachmentSupported = authenticated?.attachmentProtocol == true)
     }
 
     var onMessage: (UUID, MessageEnvelope) -> Unit = { _, _ -> }
+    var onAttachment: (UUID, AttachmentFrame) -> Unit = { _, _ -> }
+
+    fun transmitAttachment(expected: UUID, frame: AttachmentFrame, completed: (Boolean) -> Unit): Boolean {
+        val active = state.value
+        if (active.messagingSession != expected || !active.attachmentSupported || active.finishing) return false
+        val raw = ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.ATTACHMENT,
+            expected, request, AttachmentFrame.encode(frame)))
+        return transport?.sendTerminal(raw) { sent -> if (state.value.messagingSession == expected) completed(sent) } == true
+    }
     var onWifiPrepare: (UUID, UUID) -> Boolean = { _, _ -> false }
     var onWifiPrepared: (UUID, Boolean) -> Unit = { _, _ -> }
     var onWifiReadySent: (UUID) -> Unit = {}
@@ -262,6 +273,12 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
                 if (frame.payload.size != 17 || frame.payload.last().toInt() !in 0..1) return fail("Invalid Wi-Fi Direct readiness response")
                 val ticket = checkNotNull(frame.payload.copyOf(16).readTicket())
                 onWifiPrepared(ticket, frame.payload.last() == 1.toByte())
+            }
+            ConnectionControlProtocol.Type.ATTACHMENT -> {
+                val active = state.value
+                if (active.messagingSession != frame.sessionId || !active.attachmentSupported || active.finishing) return
+                val attachment = AttachmentFrame.decode(frame.payload) ?: return fail("Invalid attachment frame")
+                onAttachment(frame.sessionId, attachment)
             }
             ConnectionControlProtocol.Type.TEXT_MESSAGE, ConnectionControlProtocol.Type.DELIVERY_ACK,
             ConnectionControlProtocol.Type.DELETE_MESSAGE, ConnectionControlProtocol.Type.DELETE_ACK,

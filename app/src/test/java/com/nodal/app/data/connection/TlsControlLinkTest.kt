@@ -220,6 +220,31 @@ class TlsControlLinkTest {
             writes.withLock { transform(data.value).also { data.value = it } }
     }
 
+    @Test fun attachmentFramesRequireTheApprovedCurrentTlsSession() = runBlocking {
+        val job = Job(coroutineContext[Job])
+        val scope = CoroutineScope(coroutineContext + job)
+        try {
+            withTimeout(12_000) {
+                val a = facade(scope, alice, aliceContext, DataStorePeerTrust(MemoryPreferences()))
+                val b = facade(scope, bob, bobContext, DataStorePeerTrust(MemoryPreferences()))
+                val frame = com.nodal.app.domain.messaging.AttachmentFrame.Offer(UUID.randomUUID(), 1,
+                    com.nodal.app.domain.messaging.AttachmentInfo("sample.txt", "text/plain", 7, "a".repeat(64)))
+                val received = Channel<com.nodal.app.domain.messaging.AttachmentFrame>(1)
+                b.attachmentReceiver { _, packet -> received.trySend(packet) }
+                open(a, b)
+                b.state.first { it.phase == ConnectionPhase.INCOMING_PENDING }
+                assertFalse(a.transmitAttachment(UUID.randomUUID(), frame) {})
+                assertTrue(received.tryReceive().isFailure)
+                b.accept()
+                val session = checkNotNull(approved(a).messagingSession)
+                assertTrue(approved(b).attachmentSupported)
+                assertFalse(a.transmitAttachment(UUID.randomUUID(), frame) {})
+                assertTrue(a.transmitAttachment(session, frame) {})
+                assertEquals(frame, received.receive())
+            }
+        } finally { job.cancel(); job.join() }
+    }
+
     @Test fun approvalPinsKeysAndReconnectDeliversOnlyToTheAuthenticatedPeer() = runBlocking {
         val owner = Job(coroutineContext[Job])
         val scope = CoroutineScope(coroutineContext + owner)
