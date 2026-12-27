@@ -154,19 +154,19 @@ internal abstract class Messages {
     abstract suspend fun interrupted(owner: String, peer: String)
     @Query("SELECT status FROM ChatMessage WHERE seq=:seq")
     abstract fun status(seq: Long): Flow<String?>
-    @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND deletion IS NULL AND status IN ('QUEUED','SENDING','SENT','RETRY_REQUIRED')")
-    abstract suspend fun acknowledge(local: String, peer: String, id: String)
+    @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND deletion IS NULL AND (peerPin IS NULL OR peerPin=:pin) AND status IN ('QUEUED','SENDING','SENT','RETRY_REQUIRED')")
+    abstract suspend fun acknowledge(local: String, peer: String, id: String, pin: String? = null)
 
     @Query("""
         SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND sender=:owner
-        AND (status='QUEUED' OR (deletion='PENDING' AND peerPin=:pin))
+        AND ((status='QUEUED' AND (peerPin IS NULL OR peerPin=:pin)) OR (deletion='PENDING' AND peerPin=:deletionPin))
         ORDER BY CASE WHEN deletion='PENDING' THEN 0 ELSE 1 END, seq LIMIT 1
     """)
-    abstract fun nextWork(owner: String, peer: String, pin: String?): Flow<ChatMessage?>
+    abstract fun nextWork(owner: String, peer: String, pin: String?, deletionPin: String? = pin): Flow<ChatMessage?>
     @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND sender=:owner AND deletion='PENDING' AND peerPin=:pin ORDER BY seq LIMIT 1")
     abstract fun nextDeletion(owner: String, peer: String, pin: String?): Flow<ChatMessage?>
 
-    @Query("UPDATE ChatMessage SET status='SENDING', attempts=attempts+1, peerPin=COALESCE(peerPin,:pin) WHERE seq=:seq AND status='QUEUED'")
+    @Query("UPDATE ChatMessage SET status='SENDING', attempts=attempts+1, peerPin=COALESCE(peerPin,:pin) WHERE seq=:seq AND status='QUEUED' AND (peerPin IS NULL OR peerPin=:pin)")
     abstract suspend fun claimSend(seq: Long, pin: String?): Int
     @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND seq=:seq")
     abstract suspend fun selected(owner: String, peer: String, seq: Long): ChatMessage?
@@ -287,32 +287,37 @@ internal abstract class Messages {
         finishRestore()
     }
 
-    @Transaction open suspend fun enqueue(owner: String, peer: String, body: String, time: SendTime? = null) {
+    @Transaction open suspend fun enqueue(owner: String, peer: String, body: String, time: SendTime? = null, fingerprint: String? = null) {
         require(MessageEnvelope.valid(body) && known(owner, peer) != null)
         val now = time?.wall ?: System.currentTimeMillis()
         check(insert(ChatMessage(id = UUID.randomUUID().toString(), owner = owner, peer = peer,
             sender = owner, recipient = peer, body = body, created = now, stored = now, status = "QUEUED",
-            sendElapsed = time?.elapsed, sendBoot = time?.boot)) != -1L)
+            sendElapsed = time?.elapsed, sendBoot = time?.boot, peerPin = fingerprint)) != -1L)
     }
 
-    @Transaction open suspend fun receive(conversation: Conversation, envelope: MessageEnvelope, fingerprint: String? = null): Boolean {
-        val body = envelope.text ?: return false
+    suspend fun receive(conversation: Conversation, envelope: MessageEnvelope, fingerprint: String? = null): Boolean =
+        receiveText(conversation, envelope, fingerprint) != TextReceipt.REJECTED
+
+    @Transaction open suspend fun receiveText(conversation: Conversation, envelope: MessageEnvelope, fingerprint: String?): TextReceipt {
+        val body = envelope.text ?: return TextReceipt.REJECTED
         val id = envelope.id.toString()
         val sender = envelope.sender.toString()
         val local = envelope.recipient.toString()
-        if (local != conversation.owner || sender != conversation.peer || envelope.created < 0) return false
+        if (local != conversation.owner || sender != conversation.peer || envelope.created < 0) return TextReceipt.REJECTED
         remember(conversation)
         val row = ChatMessage(id = id, sender = sender, owner = local, peer = sender, recipient = local,
             body = body, created = envelope.created, stored = System.currentTimeMillis(), status = "RECEIVED", peerPin = fingerprint)
-        if (insert(row) != -1L) return true
-        val previous = find(sender, id) ?: return false
-        if (previous.status == "ATTACHMENT") return false
+        if (insert(row) != -1L) return TextReceipt.INSERTED
+        val previous = find(sender, id) ?: return TextReceipt.REJECTED
+        if (previous.status == "ATTACHMENT") return TextReceipt.REJECTED
         if (previous.owner != local || previous.peer != sender || previous.recipient != local ||
-            previous.created != envelope.created || (previous.peerPin != null && previous.peerPin != fingerprint)) return false
+            previous.created != envelope.created || (previous.peerPin != null && previous.peerPin != fingerprint)) return TextReceipt.REJECTED
         if (previous.deletion == "EARLY") erase(previous, "REMOTE", previous.hidden, previous.peerPin)
-        return previous.deletion != null || previous.body == body
+        return if (previous.deletion != null || previous.body == body) TextReceipt.ALREADY_STORED else TextReceipt.REJECTED
     }
 }
+
+internal enum class TextReceipt { INSERTED, ALREADY_STORED, REJECTED }
 
 @Database(entities = [ChatMessage::class, Conversation::class, ConversationRead::class, PendingBackupRestore::class,
     AttachmentRecord::class], version = 5, exportSchema = true)

@@ -66,7 +66,7 @@ class MessageDeletionPersistenceTest {
                 sent.copy(wall = sent.wall + 120_000, elapsed = sent.elapsed + 120_000), pin))
             assertFalse(dao.deleteForEveryone(chat.owner, chat.peer, attempted.id, sent, differentPin))
             assertTrue(dao.deleteForEveryone(chat.owner, chat.peer, attempted.id, sent, pin))
-            dao.acknowledge(chat.owner, chat.peer, attempted.id)
+            dao.acknowledge(chat.owner, chat.peer, attempted.id, pin)
             assertEquals("DELETED", dao.status(attempted.seq).first())
             assertEquals("Message deleted", dao.summaries(chat.owner).first().single().preview)
             assertEquals("", dao.selected(chat.owner, chat.peer, attempted.seq)?.body)

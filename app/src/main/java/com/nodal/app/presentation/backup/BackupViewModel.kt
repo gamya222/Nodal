@@ -22,7 +22,6 @@ internal data class BackupUi(
     val source: Uri? = null,
     val confirmRestore: Boolean = false,
     val configure: Boolean = false,
-    val foregroundGeneration: Int = 0,
 )
 
 @HiltViewModel
@@ -77,8 +76,6 @@ internal class BackupViewModel @Inject constructor(
                 val pending = try { repository.recoveryPending() } catch (_: Exception) { true }
                 if (pending) mutable.update { it.copy(ready = false) }
                 throw error
-            } finally {
-                mutable.update { it.copy(foregroundGeneration = it.foregroundGeneration + 1) }
             }
         }
 

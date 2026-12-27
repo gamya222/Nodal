@@ -125,6 +125,8 @@ internal class BleConnectionFacade(
         }
     }
 
+    fun allowNewContacts(allowed: Boolean) = coordinator.allowNewContacts(allowed)
+
     fun requestWifi(target: UUID?, manual: Boolean = true, request: () -> Unit) {
         wifiTarget = target
         wifiManual = manual

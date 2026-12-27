@@ -1,5 +1,7 @@
 package com.nodal.app.presentation.screens.discovery
 
+import com.nodal.app.data.communication.CommunicationRuntime
+
 import androidx.activity.compose.BackHandler
 import android.os.SystemClock
 import android.provider.Settings
@@ -18,6 +20,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.nodal.app.data.communication.ChatTarget
 import com.nodal.app.data.messaging.Conversation
 import com.nodal.app.domain.messaging.MessageEnvelope
 import kotlinx.coroutines.CancellationException
@@ -27,7 +33,7 @@ import java.util.Date
 import java.util.UUID
 
 @Composable
-internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, back: () -> Unit, details: () -> Unit) {
+internal fun ChatScreen(vm: CommunicationRuntime, conversation: Conversation, back: () -> Unit, details: () -> Unit) {
     BackHandler(onBack = back)
     val connection by vm.connection.state.collectAsStateWithLifecycle()
     val online = connection.messagingSession != null && connection.peer?.deviceId.toString() == conversation.peer
@@ -95,7 +101,27 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
         )
     }
-    LaunchedEffect(rows.firstOrNull()?.seq) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var visible by remember(conversation.owner, conversation.peer) { mutableStateOf(false) }
+    DisposableEffect(lifecycle, vm, conversation.owner, conversation.peer) {
+        val token = Any()
+        val target = ChatTarget(UUID.fromString(conversation.owner), UUID.fromString(conversation.peer))
+        fun updateVisibility(active: Boolean) {
+            visible = active
+            if (active) vm.notifications.chatVisible(token, target) else vm.notifications.chatHidden(token)
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) updateVisibility(true)
+            if (event == Lifecycle.Event.ON_PAUSE) updateVisibility(false)
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            updateVisibility(false)
+        }
+    }
+    LaunchedEffect(visible, rows.firstOrNull()?.seq) {
+        if (!visible) return@LaunchedEffect
         val through = rows.firstOrNull()?.seq ?: return@LaunchedEffect
         try { vm.messages.markRead(conversation.owner, conversation.peer, through) }
         catch (e: CancellationException) { throw e }
@@ -177,18 +203,18 @@ internal fun ChatScreen(vm: NearbyDevicesViewModel, conversation: Conversation, 
                 label = { Text("Message") }, maxLines = 4, isError = bytes > MessageEnvelope.MAX_TEXT,
                 supportingText = { Text("$bytes / ${MessageEnvelope.MAX_TEXT} UTF-8 bytes") })
             Button(onClick = {
-                if (!saving && MessageEnvelope.valid(draft)) {
+                if (!saving && trustedPin != null && MessageEnvelope.valid(draft)) {
                     saving = true
                     val body = draft
                     val time = sendTime()
                     scope.launch {
-                        try { vm.messages.enqueue(conversation.owner, conversation.peer, body, time); draft = ""; error = null }
+                        try { vm.messages.enqueue(conversation.owner, conversation.peer, body, time, trustedPin); draft = ""; error = null }
                         catch (e: CancellationException) { throw e }
                         catch (_: Exception) { error = "Could not save message. Try again." }
                         finally { saving = false }
                     }
                 }
-            }, enabled = !saving && MessageEnvelope.valid(draft)) { Text("Send") }
+            }, enabled = !saving && trustedPin != null && MessageEnvelope.valid(draft)) { Text("Send") }
         }
     }
 }

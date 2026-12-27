@@ -110,6 +110,52 @@ class MessageDeliveryTest {
         } finally { scope.coroutineContext.job.cancelAndJoin(); db.close() }
     }
 
+    @Test fun committedNewTextNotifiesOnceWhileDuplicateStillGetsAcknowledged() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, MessageDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val dao = db.messages()
+        val session = UUID.randomUUID()
+        val connection = MutableStateFlow(ConnectionState(ConnectionPhase.APPROVED, PeerIdentity(remote, "Sample"),
+            messagingSession = session, peerFingerprint = "test-pin"))
+        val notified = kotlinx.coroutines.channels.Channel<MessageEnvelope>(4)
+        val acknowledgements = kotlinx.coroutines.channels.Channel<MessageEnvelope>(4)
+        val receiver = DeliveryCoordinator(scope, dao, { local }, connection, { _, packet, complete ->
+            acknowledgements.trySend(packet)
+            complete(true)
+            true
+        }, onNewMessage = { notified.trySend(it) })
+        val original = MessageEnvelope(UUID.randomUUID(), remote, local, 1, "sample")
+        val barrier = original.copy(id = UUID.randomUUID(), text = "next")
+        try {
+            withTimeout(5_000) {
+                receiver.receive(session, original)
+                receiver.receive(session, original)
+                receiver.receive(session, barrier)
+                assertEquals(listOf(original.id, original.id, barrier.id),
+                    List(3) { acknowledgements.receive().id })
+                assertEquals(listOf(original, barrier), List(2) { notified.receive() })
+                assertEquals(2, dao.history(chat.owner, chat.peer, 10).first().size)
+            }
+        } finally { scope.coroutineContext.job.cancelAndJoin(); db.close() }
+    }
+
+    @Test fun pinnedQueueCannotBeClaimedOrAcknowledgedByDifferentKey() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, MessageDatabase::class.java).build()
+        try {
+            val dao = db.messages()
+            dao.remember(chat)
+            dao.enqueue(chat.owner, chat.peer, "queued", fingerprint = "original")
+            val row = checkNotNull(dao.next(chat.owner, chat.peer).first())
+            assertNull(dao.nextWork(chat.owner, chat.peer, "changed").first())
+            assertEquals(0, dao.claimSend(row.seq, "changed"))
+            assertEquals(1, dao.claimSend(row.seq, "original"))
+            dao.acknowledge(chat.owner, chat.peer, row.id, "changed")
+            assertEquals("SENDING", dao.status(row.seq).first())
+            dao.acknowledge(chat.owner, chat.peer, row.id, "original")
+            assertEquals("DELIVERED", dao.status(row.seq).first())
+        } finally { db.close() }
+    }
+
     @Test fun interruptedWriteRequeuesAndWaitsForTheCorrectApprovedPeer() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(context, MessageDatabase::class.java).build()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)

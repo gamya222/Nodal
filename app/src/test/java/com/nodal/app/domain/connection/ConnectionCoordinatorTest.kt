@@ -59,6 +59,8 @@ class ConnectionCoordinatorTest {
         assertTrue(updates.isEmpty())
         inject(ConnectionControlProtocol.Type.TRUST_READY)
         assertEquals(session, coordinator.state.value.messagingSession)
+        coordinator.allowNewContacts(false)
+        assertEquals(session, coordinator.state.value.messagingSession)
         profile(3, "New Name")
         runCurrent()
         profile(2, "Older Name")
@@ -66,6 +68,29 @@ class ConnectionCoordinatorTest {
         runCurrent()
         assertEquals(listOf("New Name"), updates)
         assertEquals(PeerIdentity(peer, "New Name"), coordinator.state.value.peer)
+    }
+
+    @Test fun serviceOwnershipRejectsUnknownRevokedAndChangedKeys() = runTest {
+        val peer = UUID.randomUUID()
+        val trusted = PeerTrust(peer, "pin", "Peer", false, 0, 0, "revision")
+        val store = object : PeerTrustStore {
+            override fun observe(peer: UUID) = flowOf(trusted)
+            override suspend fun read(peer: UUID) = trusted
+            override suspend fun approve(peer: UUID, fingerprint: String, name: String, previous: PeerTrust?): Boolean =
+                error("Automatic reconnection cannot write new trust")
+            override suspend fun revoke(peer: UUID) = Unit
+        }
+        for (stored in listOf(null, trusted.copy(revoked = true), trusted.copy(fingerprint = "changed"))) {
+            val coordinator = ConnectionCoordinator(backgroundScope) { identity }
+            coordinator.allowNewContacts(false)
+            val link = Link()
+            coordinator.connecting(link, transportKind = TransportKind.BLE, secure = true)
+            coordinator.connected(link, verified = SessionTrust(peer, "pin", stored, store, contactsProtocol = true))
+            assertEquals(ConnectionPhase.FAILED, coordinator.state.value.phase)
+            assertNull(coordinator.state.value.messagingSession)
+            assertTrue(link.closed)
+            assertTrue(link.sent.isEmpty())
+        }
     }
 
     @Test fun cancelledIncomingApprovalCannotCompleteWhileTrustWriteIsSuspended() = runTest {

@@ -8,6 +8,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import com.nodal.app.data.communication.ChatTarget
+import com.nodal.app.data.communication.CommunicationOwner
+import com.nodal.app.presentation.screens.connectivity.BackgroundCommunicationScreen
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
@@ -34,7 +38,6 @@ import com.nodal.app.presentation.screens.discovery.ChatScreen
 import com.nodal.app.presentation.screens.discovery.ContactDetails
 import com.nodal.app.presentation.screens.discovery.ConversationsScreen
 import com.nodal.app.presentation.screens.discovery.NearbyDevicesRoute
-import com.nodal.app.presentation.screens.discovery.NearbyDevicesViewModel
 import com.nodal.app.presentation.screens.identity.IdentityRoute
 import java.util.UUID
 import kotlinx.coroutines.flow.catch
@@ -44,13 +47,42 @@ private const val NEARBY = "nearby"
 private const val PROFILE = "profile"
 private const val CHAT = "chat"
 private const val DETAILS = "contact"
+private const val BACKGROUND = "background-communication"
 const val CONNECTIVITY_ROUTE = "connectivity"
 
 @Composable
-fun NodalApp() {
+internal fun NodalApp(communication: CommunicationOwner, pendingChat: ChatTarget?, consumeChat: () -> Unit) {
     val backup: BackupViewModel = hiltViewModel()
     val backupState by backup.state.collectAsStateWithLifecycle()
     var showBackup by rememberSaveable { mutableStateOf(false) }
+    val owner = LocalLifecycleOwner.current
+    val preferences by communication.settings.preferences.collectAsStateWithLifecycle()
+    DisposableEffect(owner, backupState.ready, showBackup) {
+        if (!backupState.ready || showBackup) communication.setMaintenance(true)
+        val token = Any()
+        val observer = LifecycleEventObserver { _, event ->
+            if (!backupState.ready || showBackup) return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    communication.setMaintenance(false)
+                    communication.visible(token)
+                    communication.startIfPermitted()
+                }
+                Lifecycle.Event.ON_RESUME -> communication.refresh()
+                Lifecycle.Event.ON_STOP -> communication.hidden(token)
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose {
+            owner.lifecycle.removeObserver(observer)
+            communication.hidden(token)
+        }
+    }
+    LaunchedEffect(preferences?.getOrNull()?.enabled, backupState.ready, showBackup) {
+        if (backupState.ready && !showBackup) communication.startIfPermitted()
+    }
+
     if (!backupState.ready) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (backupState.busy) CircularProgressIndicator()
@@ -63,36 +95,36 @@ fun NodalApp() {
     }
     val nav = rememberNavController()
     val identity: IdentityViewModel = hiltViewModel()
-    val foreground: NearbyDevicesViewModel = hiltViewModel(key = "discovery-${backupState.foregroundGeneration}")
     val profile by identity.state.collectAsStateWithLifecycle()
     if (showBackup) {
         BackupScreen(backup, profile.identity != null,
             close = { showBackup = false; nav.popBackStack(HOME, inclusive = false) },
-            stop = foreground::stopForRestore)
+            stop = communication::stopForRestore)
         return
     }
+    val currentRuntime by communication.runtime.collectAsStateWithLifecycle()
+    val foreground = currentRuntime ?: return
     val connection by foreground.connection.state.collectAsStateWithLifecycle()
-    val owner = LocalLifecycleOwner.current
     val backStack by nav.currentBackStackEntryAsState()
-    DisposableEffect(owner, foreground) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> foreground.resume {}
-                Lifecycle.Event.ON_RESUME -> foreground.refresh()
-                Lifecycle.Event.ON_STOP -> foreground.leave()
-                else -> Unit
-            }
-        }
-        owner.lifecycle.addObserver(observer)
-        onDispose { owner.lifecycle.removeObserver(observer); foreground.leave() }
-    }
 
     fun chat(peer: UUID) = nav.navigate("$CHAT/$peer") { launchSingleTop = true }
+
+    LaunchedEffect(pendingChat, profile.identity?.deviceId) {
+        val target = pendingChat ?: return@LaunchedEffect
+        val localId = profile.identity?.deviceId ?: return@LaunchedEffect
+        if (target.owner == localId) chat(target.peer)
+        consumeChat()
+    }
+
+    fun openBackup() {
+        communication.setMaintenance(true)
+        showBackup = true
+    }
 
     NavHost(nav, startDestination = HOME) {
         composable(HOME) {
             if (profile.identity == null) IdentityRoute(onBack = {}, viewModel = identity,
-                restore = { foreground.leave(); showBackup = true })
+                restore = ::openBackup)
             else ConversationsScreen(foreground, add = { nav.navigate(NEARBY) }, profile = { nav.navigate(PROFILE) },
                 settings = { nav.navigate(CONNECTIVITY_ROUTE) }, open = ::chat)
         }
@@ -102,7 +134,11 @@ fun NodalApp() {
                 nav.navigate("$CHAT/$peer") { popUpTo(NEARBY) { inclusive = true }; launchSingleTop = true }
             }, viewModel = foreground)
         }
-        composable(CONNECTIVITY_ROUTE) { ConnectivityRoute(onBack = { nav.popBackStack() }, onBackup = { foreground.leave(); showBackup = true }) }
+        composable(CONNECTIVITY_ROUTE) {
+            ConnectivityRoute(onBack = { nav.popBackStack() }, onBackup = ::openBackup,
+                onBackground = { nav.navigate(BACKGROUND) })
+        }
+        composable(BACKGROUND) { BackgroundCommunicationScreen(communication, foreground) { nav.popBackStack() } }
         listOf(CHAT, DETAILS).forEach { screen ->
             composable("$screen/{peer}") { entry ->
                 val local = profile.identity?.deviceId?.toString().orEmpty()

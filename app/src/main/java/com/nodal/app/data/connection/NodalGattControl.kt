@@ -46,6 +46,7 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
     private val reassembly = mutableMapOf<String, ControlFragments.Reassembler>()
     private var server: BluetoothGattServer? = null
     private var ready = false
+    val isReady get() = ready
     private var completion: ((Boolean) -> Unit)? = null
     private var generation = 0L
     private val handler = Handler(Looper.getMainLooper())

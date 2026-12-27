@@ -90,3 +90,11 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 - Bounded TLS attachment frames carry a stable transfer and message ID. The receiver checks offsets, byte count and SHA-256, publishes the app-private file, and commits Room state before acknowledging delivery. Interrupted files restart from zero.
 - Room 4→5 adds attachment records alongside existing message IDs and deletion markers. Backup payload schema 3 preserves metadata and delivery state without file contents. The backup and restore screens explain this limit.
 - The targeted JVM run passed all 50 tests. The host SQLite 4→5 migration check, incremental debug and instrumentation APK builds, and lint passed. Lint reported 0 errors and 12 warnings. Device execution is pending. See [attachment test results](docs/TESTING.md#phase-11-attachments).
+
+## Phase 12
+
+- Connectivity settings include an opt-in background communication service. It starts from visible Nodal UI and shares one BLE connection and delivery runtime with the UI. Users can stop it from its ongoing notification or settings.
+- Filtered, low-power discovery uses 30-second windows with cooldown and backoff. Background sessions require pinned mutual TLS, and queued text remains bound to its recorded peer key. Unknown contacts need foreground approval.
+- Newly stored authenticated text can post a generic notification. Optional previews default off, a tap opens the matching conversation, and duplicate packets and resumed chats do not produce extra notifications.
+- Background operation is best effort. Reopen Nodal after process death or force-stop. Wi-Fi Direct remains foreground-only. Room and backup payload versions are unchanged.
+- All 55 targeted JVM tests passed, along with incremental debug assembly, test APK assembly and lint. Android instrumentation execution and physical acceptance are pending. See [Phase 12 validation](docs/TESTING.md#phase-12-background-communication).

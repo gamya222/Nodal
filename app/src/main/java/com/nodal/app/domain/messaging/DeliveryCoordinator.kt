@@ -3,6 +3,7 @@ package com.nodal.app.domain.messaging
 import com.nodal.app.data.messaging.ChatMessage
 import com.nodal.app.data.messaging.Conversation
 import com.nodal.app.data.messaging.Messages
+import com.nodal.app.data.messaging.TextReceipt
 import com.nodal.app.domain.connection.ConnectionState
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -11,7 +12,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
-/** One foreground worker serializes text and deletion writes on the approved link. */
+/** One communication worker serializes text and deletion writes on the approved link. */
 internal class DeliveryCoordinator(
     scope: CoroutineScope,
     private val messages: Messages,
@@ -22,6 +23,7 @@ internal class DeliveryCoordinator(
     private val onWriteTimeout: (UUID) -> Unit = {},
     private val trustedPin: suspend (UUID) -> String? = { null },
     private val textAllowed: (ConnectionState) -> Boolean = { true },
+    private val onNewMessage: (MessageEnvelope) -> Unit = {},
 ) {
     companion object {
         const val ACK_TIMEOUT_MS = 8_000L
@@ -60,7 +62,7 @@ internal class DeliveryCoordinator(
                         messages.resumeDeletions(owner, remote, pin)
                     }
                     while (currentCoroutineContext().isActive) {
-                        val work = if (textAllowed(current)) messages.nextWork(owner, remote, pin) else messages.nextDeletion(owner, remote, pin)
+                        val work = if (textAllowed(current)) messages.nextWork(owner, remote, current.peerFingerprint, pin) else messages.nextDeletion(owner, remote, pin)
                         val row = work.filterNotNull().first()
                         if (connection.value.finishing) return@collectLatest
                         val writeCompleted = if (row.deletion == "PENDING") sendDeletion(session, row)
@@ -119,9 +121,13 @@ internal class DeliveryCoordinator(
                 DeletionFrame.REJECT -> messages.rejectDeletion(owner, remote, packet.id.toString(), packet.created, pin)
             }
         } else if (packet.text == null) {
-            messages.acknowledge(owner, remote, packet.id.toString())
-        } else if (messages.receive(conversation, packet, pin)) {
-            transmit(session, packet.copy(sender = packet.recipient, recipient = packet.sender, text = null)) {}
+            messages.acknowledge(owner, remote, packet.id.toString(), pin)
+        } else {
+            val receipt = messages.receiveText(conversation, packet, pin)
+            if (receipt != TextReceipt.REJECTED) {
+                transmit(session, packet.copy(sender = packet.recipient, recipient = packet.sender, text = null)) {}
+            }
+            if (receipt == TextReceipt.INSERTED && pin != null) onNewMessage(packet)
         }
     }
 

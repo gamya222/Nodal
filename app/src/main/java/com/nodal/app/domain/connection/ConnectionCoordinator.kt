@@ -52,6 +52,14 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     private val remoteRemovals = mutableSetOf<UUID>()
     private val usernameValidator = UsernameValidator()
     private var wifiTicket: UUID? = null
+    private var newContactsAllowed = true
+
+    fun allowNewContacts(allowed: Boolean) {
+        newContactsAllowed = allowed
+        if (!allowed && authentication == SessionAuthentication.FIRST_CONTACT) {
+            fail("Open Nodal to approve a new contact")
+        }
+    }
 
     private fun publish(next: ConnectionState) {
         val authenticated = trust?.takeIf { next.messagingSession != null && authentication == SessionAuthentication.AUTHENTICATED }
@@ -116,13 +124,18 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
     fun connected(link: ConnectionTransport, transportKind: TransportKind? = null, target: UUID? = null,
         verified: SessionTrust? = null, replacementTicket: UUID? = null) {
         if (transport != null && transport !== link) { link.close(); return }
-        if (authentication == SessionAuthentication.AUTHENTICATING && verified == null) return fail("Authentication is required")
+        if ((authentication == SessionAuthentication.AUTHENTICATING || !newContactsAllowed) && verified == null) {
+            return fail("Authentication is required")
+        }
         transport = link
         if (transportKind != null) kind = transportKind
         if (target != null) expectedPeer = target
         if (verified != null) {
             if (verified.keyConflict || verified.peer == local()?.deviceId ||
                 (expectedPeer != null && expectedPeer != verified.peer)) return fail("Peer identity or trusted key does not match")
+            if (!newContactsAllowed && (!verified.trusted || !verified.contactsProtocol)) {
+                return fail("Open Nodal to approve a new contact")
+            }
             trust = verified
             authentication = if (verified.trusted) SessionAuthentication.TRUSTED_KEY else SessionAuthentication.FIRST_CONTACT
         }

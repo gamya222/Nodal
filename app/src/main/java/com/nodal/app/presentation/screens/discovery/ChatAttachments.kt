@@ -1,5 +1,7 @@
 package com.nodal.app.presentation.screens.discovery
 
+import com.nodal.app.data.communication.CommunicationRuntime
+
 import android.graphics.Bitmap
 import android.net.Uri
 import android.content.pm.PackageManager
@@ -25,7 +27,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun AttachmentWifiPermissions(vm: NearbyDevicesViewModel) {
+internal fun AttachmentWifiPermissions(vm: CommunicationRuntime) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var checked by remember { mutableIntStateOf(0) }
@@ -40,7 +42,7 @@ internal fun AttachmentWifiPermissions(vm: NearbyDevicesViewModel) {
 }
 
 @Composable
-internal fun AttachmentPicker(vm: NearbyDevicesViewModel, conversation: Conversation, enabled: Boolean, time: () -> SendTime) {
+internal fun AttachmentPicker(vm: CommunicationRuntime, conversation: Conversation, enabled: Boolean, time: () -> SendTime) {
     var picker by rememberSaveable { mutableStateOf(false) }
     var chosen by rememberSaveable(conversation.peer) { mutableStateOf<String?>(null) }
     var selection by remember { mutableStateOf<AttachmentSelection?>(null) }
@@ -101,7 +103,7 @@ internal fun AttachmentPicker(vm: NearbyDevicesViewModel, conversation: Conversa
 }
 
 @Composable
-internal fun AttachmentMessage(vm: NearbyDevicesViewModel, row: AttachmentRecord, senderName: String, trusted: Boolean, onError: (String) -> Unit) {
+internal fun AttachmentMessage(vm: CommunicationRuntime, row: AttachmentRecord, senderName: String, trusted: Boolean, onError: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var working by remember(row.id) { mutableStateOf(false) }
     var thumb by remember(row.id) { mutableStateOf<Bitmap?>(null) }

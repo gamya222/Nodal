@@ -93,21 +93,31 @@ internal class AndroidDiscoveryRadio @Inject constructor(
         failure: (DiscoveryException) -> Unit,
     ): AutoCloseable = scan(ScanSettings.SCAN_MODE_BALANCED, result, failure)
 
+    override fun scanInBackground(
+        result: (ByteArray?, Int?) -> Unit,
+        failure: (DiscoveryException) -> Unit,
+    ): AutoCloseable = scan(ScanSettings.SCAN_MODE_LOW_POWER, result, failure)
+
     private fun scan(
         mode: Int,
         result: (ByteArray?, Int?) -> Unit,
         failure: (DiscoveryException) -> Unit,
     ): AutoCloseable = platformCall {
         val scanner = adapter?.bluetoothLeScanner ?: throw DiscoveryException(DiscoveryIssue.SCANNER_UNAVAILABLE)
+        val closed = AtomicBoolean()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, scan: ScanResult) {
                 val payload = scan.scanRecord?.getServiceData(uuid)
-                DiscoveryProtocol.decode(payload)?.let { endpoints.record(it, scan.device, SystemClock.elapsedRealtime()) }
-                mainExecutor.execute { result(payload, scan.rssi.takeIf { it in -127..20 }) }
+                mainExecutor.execute {
+                    if (!closed.get()) {
+                        DiscoveryProtocol.decode(payload)?.let { endpoints.record(it, scan.device, SystemClock.elapsedRealtime()) }
+                        result(payload, scan.rssi.takeIf { it in -127..20 })
+                    }
+                }
             }
 
             override fun onScanFailed(errorCode: Int) {
-                mainExecutor.execute { failure(DiscoveryException(DiscoveryIssue.SCAN_FAILED, errorCode)) }
+                mainExecutor.execute { if (!closed.get()) failure(DiscoveryException(DiscoveryIssue.SCAN_FAILED, errorCode)) }
             }
         }
         val filter = ScanFilter.Builder().setServiceUuid(uuid).build()
@@ -119,7 +129,6 @@ internal class AndroidDiscoveryRadio @Inject constructor(
         if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
             throw DiscoveryException(DiscoveryIssue.PERMISSION_REQUIRED)
         }
-        val closed = AtomicBoolean()
         // This flag is only accessed by the serial scanner executor.
         var startAttempted = false
         scanCommands.execute {

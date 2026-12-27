@@ -351,3 +351,18 @@ Incremental debug and instrumentation APK builds passed. Lint reported **0 error
 - Accept a larger file over Wi-Fi Direct. Verify no Wi-Fi setup before acceptance, resume existing chat over BLE after the idle timeout, and try a setup failure without oversized BLE fallback.
 - Interrupt, cancel, retry, revoke, and rotate during transfers. Confirm stable IDs, no duplicate received file, and text progress on BLE where available.
 - Test both deletion actions, backup restore of attachment details, the exclusion of file contents, and preservation of prior deletion markers.
+
+## Phase 12 background communication
+
+The targeted JVM selection covers service admission and ownership tokens, default opt-out, stale lifecycle callbacks, Bluetooth prerequisites, bounded discovery and backoff, notification eligibility, trusted handshake and rejection, BLE facade cleanup, TLS, and affected attachment and deletion protocol regressions. Android tests use real Room to check that a committed text message triggers one notification event while a duplicate can still be acknowledged, and that a changed key cannot claim or acknowledge a pinned queue entry.
+
+The Phase 12 run of CommunicationOwnershipTest, DiscoverySessionTest, TrustedReconnectScheduleTest, BleConnectionFacadeTest, ConnectionCoordinatorTest, TlsControlLinkTest, MessageDeletionTest and AttachmentProtocolTest passed **55 tests, with 0 failed and 0 skipped**. Incremental `assembleDebug`, `assembleDebugAndroidTest` and `lintDebug` passed. Lint reported 0 errors and 12 warnings. The Android tests compiled and remain unexecuted. No physical acceptance was performed for Phase 12, and Phase 11 attachment physical acceptance remains pending.
+
+### Physical acceptance checklist
+
+- Upgrade an existing installation. Confirm the default remains disabled and contacts, pending messages, deletions and attachments are preserved.
+- Enable background communication with Nodal open. Check the service indicator, Stop action, app toggle and recovery after denied Nearby Devices permissions or a disabled Bluetooth radio. Confirm there is one service and one BLE session during activity recreation.
+- On two trusted phones, minimize and turn screens off. Check trusted reconnection, profile updates, queued texts and deletes, and durable delivery acknowledgements. Move out of range and return. Check that revoked and changed keys cannot authorize traffic and that an unknown peer needs a foreground approval.
+- On API 33 or later, deny notifications and verify storage and delivery. Grant them and verify generic content, opt-in previews, the correct conversation on tap, unread counts, and no duplicate alert or alert for a visible chat.
+- Minimize during an accepted BLE attachment and an explicit Wi-Fi Direct transfer. Check recovery with the same transfer ID, file integrity, and owned-group cleanup. Confirm the background service does not initiate Wi-Fi Direct.
+- Observe behavior during Doze and representative manufacturer battery restrictions. Stop the service through Android, then force-stop and reopen Nodal. Verify that reopening rechecks authorization. Record repeatable behavior and coverage gaps per device.

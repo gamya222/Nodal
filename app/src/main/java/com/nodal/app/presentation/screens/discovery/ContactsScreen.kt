@@ -1,5 +1,7 @@
 package com.nodal.app.presentation.screens.discovery
 
+import com.nodal.app.data.communication.CommunicationRuntime
+
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,7 +27,7 @@ import kotlinx.coroutines.flow.catch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ConversationsScreen(
-    vm: NearbyDevicesViewModel,
+    vm: CommunicationRuntime,
     add: () -> Unit,
     profile: () -> Unit,
     settings: () -> Unit,
@@ -94,7 +96,7 @@ private fun ConversationRow(row: ConversationSummary, name: String, id: String, 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ContactDetails(
-    vm: NearbyDevicesViewModel,
+    vm: CommunicationRuntime,
     conversation: Conversation,
     back: () -> Unit,
     chat: () -> Unit,

@@ -16,6 +16,7 @@ class DiscoverySessionTest {
     private class Radio : DiscoveryRadio {
         var issue: DiscoveryIssue? = null
         var scanStarts = 0
+        var lowPowerStarts = 0
         var scanStops = 0
         var advertisingStarts = 0
         var advertisingStops = 0
@@ -38,6 +39,11 @@ class DiscoverySessionTest {
             return AutoCloseable { scanStops++ }
         }
 
+        override fun scanInBackground(result: (ByteArray?, Int?) -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable {
+            lowPowerStarts++
+            return scan(result, failure)
+        }
+
         override fun advertise(token: Long, windowMs: Long, ready: () -> Unit, failure: (DiscoveryException) -> Unit): AutoCloseable {
             advertisingStartError?.let { throw it }
             advertisingStarts++
@@ -56,6 +62,26 @@ class DiscoverySessionTest {
         scope: CoroutineScope = backgroundScope,
         tokens: DiscoveryTokenProvider = DiscoveryTokenProvider({ testScheduler.currentTime }) { 100L },
     ): DiscoverySession = DiscoverySession(radio, scope, { testScheduler.currentTime }, tokens)
+
+    @Test fun backgroundWindowHasOneLowPowerScannerAndDropsCallbacksAfterRelease() = runTest {
+        val radio = Radio()
+        val session = session(radio)
+        session.start(rotateTokenAfterMs = 120_000, lowPower = true)
+        session.start(rotateTokenAfterMs = 120_000, lowPower = true)
+        assertEquals(1, radio.lowPowerStarts)
+        assertEquals(1, radio.advertisingStarts)
+        radio.ready()
+        val oldResult = radio.result
+        advanceTimeBy(30_000)
+        runCurrent()
+        assertEquals(DiscoveryPhase.EXPIRED, session.state.value.phase)
+        assertEquals(1, radio.scanStops)
+        assertEquals(1, radio.advertisingStops)
+        session.start()
+        oldResult(DiscoveryProtocol.encode(500L), -50)
+        assertTrue(session.state.value.peers.isEmpty())
+        assertEquals(1, radio.lowPowerStarts)
+    }
 
     @Test fun startupWaitsForAdvertisingAndRepeatedActionsAreIdempotent() = runTest {
         val radio = Radio()
