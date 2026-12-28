@@ -25,6 +25,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.nodal.app.data.communication.ChatTarget
 import com.nodal.app.data.messaging.Conversation
+import com.nodal.app.domain.connection.SessionAuthentication
 import com.nodal.app.domain.messaging.MessageEnvelope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -141,7 +142,9 @@ internal fun ChatScreen(vm: CommunicationRuntime, conversation: Conversation, ba
             vm.transportStatus?.let { Text(it) }
             if (contact?.revoked == true) Text("Contact removed. Approve again to deliver queued messages.")
         }
-        Text("Development chat · No end-to-end encryption", style = MaterialTheme.typography.bodySmall)
+        if (online && connection.authentication == SessionAuthentication.AUTHENTICATED) {
+            Text("Authenticated TLS connection", style = MaterialTheme.typography.bodySmall)
+        }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true) {
             items(rows, key = { it.seq }) { row ->
                 val outgoing = row.sender == conversation.owner
@@ -196,6 +199,10 @@ internal fun ChatScreen(vm: CommunicationRuntime, conversation: Conversation, ba
         (error ?: attachmentError ?: deliveryError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (attachmentRows.any { !it.archived && it.size > com.nodal.app.domain.messaging.AttachmentPolicy.BLE_LIMIT &&
                 it.state !in setOf("DELIVERED", "REJECTED", "CANCELLED") }) AttachmentWifiPermissions(vm)
+        val wifi by vm.wifiState.collectAsStateWithLifecycle()
+        if (attachmentRows.any { it.size > com.nodal.app.domain.messaging.AttachmentPolicy.BLE_LIMIT &&
+                it.state in setOf("ACCEPTED", "TRANSFERRING", "RETRY") } &&
+            wifi.status != "Wi-Fi Direct is idle") Text(wifi.status, style = MaterialTheme.typography.bodySmall)
         val bytes = draft.encodeToByteArray().size
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AttachmentPicker(vm, conversation, trustedPin != null && (!online || connection.attachmentSupported), ::sendTime)

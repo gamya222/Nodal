@@ -8,6 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WifiDirectGroupTest {
+    @Test fun qualifiedTxtCanIdentifyEndpointWithoutPtrAndRejectsUnrelatedRecords() {
+        assertEquals(42L, nodalWifiHint("Nodal-v1._nodal._tcp.local.", "000000000000002a"))
+        assertNull(nodalWifiHint("Other._nodal._tcp.local.", "000000000000002a"))
+        assertNull(nodalWifiHint("Nodal-v1._nodal._tcp.local.", "invalid"))
+        assertNull(nodalWifiHint("Nodal-v1._nodal._tcp.local.", null))
+    }
+
     @Test fun incomingGroupRequiresOneRecentlyDiscoveredPeer() {
         val visible = setOf("nodal")
         assertEquals("nodal", matchWifiDirectPeer(listOf("nodal"), null, visible::contains))

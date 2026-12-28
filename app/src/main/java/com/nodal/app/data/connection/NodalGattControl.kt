@@ -41,6 +41,8 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
     override val connectedPeers = connected.map { it.address }
     private val disconnected = MutableSharedFlow<String>(extraBufferCapacity = 4)
     override val disconnectedPeers = disconnected.asSharedFlow()
+    private val mtuByPeer = mutableMapOf<String, Int>()
+    override fun fragmentCapacity(peer: String) = ControlFragments.capacity(mtuByPeer[peer] ?: ControlFragments.DEFAULT_MTU)
     private val subscribers = mutableSetOf<String>()
     private val invalidNotifications = mutableSetOf<String>()
     private val reassembly = mutableMapOf<String, ControlFragments.Reassembler>()
@@ -51,6 +53,11 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
     private var generation = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val devices = mutableMapOf<String, BluetoothDevice>()
+    private var notificationStart = 0L
+    private var notificationBytes = 0
+    private var completedOperations = 0
+    private var completedBytes = 0L
+    private var callbackMicros = 0L
     private val notifications = NotificationQueue(::submitNotification, { handler.postDelayed(it, 5_000) }, handler::removeCallbacks)
 
     fun ensureReady(result: (Boolean) -> Unit) {
@@ -69,6 +76,11 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
         server = null
         ready = false
         notifications.cancel()
+        completedOperations = 0
+        completedBytes = 0
+        callbackMicros = 0
+        notificationStart = 0
+        mtuByPeer.clear()
         subscribers.clear()
         invalidNotifications.clear()
         reassembly.clear()
@@ -91,6 +103,8 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
         if (!ready || peer !in subscribers) return false
         val characteristic = server?.getService(SERVICE_UUID)?.getCharacteristic(SERVER_TO_CLIENT_UUID) ?: return false
         characteristic.value = fragment
+        notificationStart = android.os.SystemClock.elapsedRealtimeNanos()
+        notificationBytes = fragment.size
         val accepted = try {
             if (!permitted()) false else if (Build.VERSION.SDK_INT >= 33) {
                 server?.notifyCharacteristicChanged(device, characteristic, false, fragment) == BluetoothStatusCodes.SUCCESS
@@ -126,6 +140,7 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
                     connectedMutable.tryEmit(device)
                 }
                 if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                    mtuByPeer.remove(device.address)
                     subscribers.remove(device.address)
                     invalidNotifications.remove(device.address)
                     reassembly.remove(device.address)
@@ -135,13 +150,27 @@ internal class NodalGattControlServer @Inject constructor(@ApplicationContext pr
                 }
             }
         }
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) = dispatch {
+            mtuByPeer[device.address] = mtu
+            if (com.nodal.app.BuildConfig.DEBUG) android.util.Log.d("NodalBleRate", "server mtu=$mtu cap=${fragmentCapacity(device.address)}")
+        }
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
-            dispatch { notifications.completed(device.address, status == BluetoothGatt.GATT_SUCCESS) }
+            dispatch {
+                if (com.nodal.app.BuildConfig.DEBUG && notificationStart != 0L && status == BluetoothGatt.GATT_SUCCESS) {
+                    completedOperations++
+                    completedBytes += notificationBytes
+                    callbackMicros += (android.os.SystemClock.elapsedRealtimeNanos() - notificationStart) / 1000
+                    if (completedOperations % 64 == 0) android.util.Log.d("NodalBleRate",
+                        "server cumulative ops=$completedOperations bytes=$completedBytes callback_us=$callbackMicros")
+                }
+                notificationStart = 0L
+                notifications.completed(device.address, status == BluetoothGatt.GATT_SUCCESS)
+            }
         }
         override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
             val payload = value.copyOf()
             dispatch {
-                val valid = characteristic.uuid == CLIENT_TO_SERVER_UUID && !preparedWrite && offset == 0 && payload.isNotEmpty()
+                val valid = characteristic.uuid == CLIENT_TO_SERVER_UUID && !preparedWrite && offset == 0 && payload.size in 5..fragmentCapacity(device.address)
                 if (responseNeeded && permitted()) try { server?.sendResponse(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: SecurityException) { }
                 if (valid) reassembly.getOrPut(device.address) { ControlFragments.Reassembler() }.accept(payload)?.let { inboundMutable.tryEmit(Inbound(device, it)) }
             }

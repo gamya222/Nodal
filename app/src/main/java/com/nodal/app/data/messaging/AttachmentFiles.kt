@@ -2,7 +2,6 @@ package com.nodal.app.data.messaging
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.nodal.app.domain.messaging.AttachmentInfo
@@ -59,7 +58,7 @@ internal class AttachmentDisk(private val directory: File, private val free: () 
                 sink.fd.sync()
             } }
             val info = AttachmentInfo(name, mime, count, digest.digest().hex())
-            require(info.valid() && matchesType(temp, mime)) { "This attachment is empty or its file type is unsupported." }
+            require(info.valid() && matchesType(temp, mime) && validImage(temp, mime)) { "This attachment is empty or its file type is unsupported." }
             check(temp.renameTo(output)) { "Could not save staged attachment." }
             syncDirectory(directory)
             return info
@@ -104,7 +103,7 @@ internal class AttachmentDisk(private val directory: File, private val free: () 
                 digest.update(buffer, 0, read)
             }
         }
-        if (digest.digest().hex() != info.sha256) return false
+        if (digest.digest().hex() != info.sha256 || !validImage(temp, info.mime)) return false
         RandomAccessFile(temp, "rw").use { it.fd.sync() }
         // A previous process can leave an uncommitted blob. The caller never replaces an available record.
         if (!temp.renameTo(output)) return false
@@ -119,6 +118,9 @@ internal class AttachmentDisk(private val directory: File, private val free: () 
         val keep = available.map { file(it.sender, it.id).name }.toHashSet()
         directory.listFiles().orEmpty().filter { it.extension == "blob" && it.name !in keep }.forEach { it.delete() }
     }
+
+    private fun validImage(file: File, mime: String): Boolean =
+        !mime.startsWith("image/") || AttachmentImages.verify(file, mime)
 
     private fun matchesType(file: File, mime: String): Boolean {
         val head = ByteArray(minOf(12, file.length().toInt()))
@@ -144,6 +146,7 @@ internal class AttachmentDisk(private val directory: File, private val free: () 
 @Singleton
 internal class AttachmentFiles @Inject constructor(@ApplicationContext context: Context) {
     private val resolver = context.contentResolver
+    val images = AttachmentImages(File(context.cacheDir, "attachment-preview"))
     val disk = AttachmentDisk(File(context.noBackupFilesDir, "attachments"), syncDirectory = { directory ->
         val descriptor = android.system.Os.open(directory.path, android.system.OsConstants.O_RDONLY, 0)
         try { android.system.Os.fsync(descriptor) } finally { android.system.Os.close(descriptor) }
@@ -167,13 +170,8 @@ internal class AttachmentFiles @Inject constructor(@ApplicationContext context: 
 
     fun source(uri: Uri): InputStream = resolver.openInputStream(uri) ?: throw IOException("Selected file is no longer available.")
 
-    suspend fun thumbnail(open: () -> InputStream): Bitmap? = withContext(Dispatchers.IO) {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        open().use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth !in 1..32768 || bounds.outHeight !in 1..32768) return@withContext null
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 320) sample *= 2
-        open().use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
+    suspend fun thumbnail(record: AttachmentRecord): Bitmap = withContext(Dispatchers.IO) {
+        AttachmentImages.thumbnail(disk.file(record.sender, record.id), record.mime)
     }
 
     suspend fun export(record: AttachmentRecord, destination: Uri) = withContext(Dispatchers.IO) {

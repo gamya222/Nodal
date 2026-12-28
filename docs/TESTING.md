@@ -366,3 +366,92 @@ The Phase 12 run of CommunicationOwnershipTest, DiscoverySessionTest, TrustedRec
 - On API 33 or later, deny notifications and verify storage and delivery. Grant them and verify generic content, opt-in previews, the correct conversation on tap, unread counts, and no duplicate alert or alert for a visible chat.
 - Minimize during an accepted BLE attachment and an explicit Wi-Fi Direct transfer. Check recovery with the same transfer ID, file integrity, and owned-group cleanup. Confirm the background service does not initiate Wi-Fi Direct.
 - Observe behavior during Doze and representative manufacturer battery restrictions. Stop the service through Android, then force-stop and reopen Nodal. Verify that reopening rechecks authorization. Record repeatable behavior and coverage gaps per device.
+
+## Optional attachment image optimization
+
+Run the directly affected JVM classes `AttachmentImagePolicyTest`, `AttachmentProtocolTest`, and `MessageDeletionTest`. The focused Android classes `AttachmentImagesTest` and `AttachmentTransferTest` use generated fixtures, Android JPEG and WebP codecs, real Room and fake attachment transports. Checks cover EXIF orientation, transparency, scale limits, corrupt and mismatched bytes, cancellation cleanup, original bytes, actual transport thresholds, consent, digest verification, deletion and retry.
+
+The targeted JVM run passed **10 tests, 0 failed, 0 skipped**. The two focused Android classes passed **12 tests** on the API 37 emulator. The attachment tests exercised real Room, real encoded files and fake transports. Incremental debug and instrumentation APK assembly passed. Lint passed with **0 errors and 12 warnings**.
+
+| Generated image | Original bytes | Optimized bytes |
+| --- | ---: | ---: |
+| JPEG with EXIF orientation | 389,672 | 52,531 |
+| JPEG used for the BLE threshold check | 152,763 | 16,763 |
+| Opaque WebP | 4,352 | 4,060 |
+| Transparent PNG to lossless WebP | 206 | 530 |
+
+The emulator exercised attachment routing decisions without real radios. The smaller JPEG was BLE-eligible after encoding. The larger optimized JPEG remained above the BLE threshold, and the transparent fixture grew while preserving alpha.
+
+Physical acceptance remains pending. On two compatible phones, pick a photo, cancel one preview, and send both an unmodified original and an optimized copy. Verify BLE eligibility when the selected file fits and verify that a larger selected file only starts Wi-Fi Direct after consent. Confirm the correct received preview and exported file, then delete or retry an attachment. Compare sizes on representative photos and transparent images.
+
+## Combined physical acceptance for Phase 11, Phase 12 and image optimization
+
+The A059P and Samsung SM-M115F ran the current working tree under the isolated `com.nodal.app.imageacceptance` application ID. Both original installs used a different signing certificate from the available debug key. The original applications, chats, identities and signing keys were left intact. The isolated pair established BLE through explicit approval. All inputs were generated fixtures. The focused emulator and JVM results above were reused.
+
+| Physical scenario | Observed transport | Receiver bytes | SHA-256 verified | Result |
+| --- | --- | ---: | --- | --- |
+| Original text document, A059P → Samsung | BLE | 416 | Yes | PASS |
+| Original text document, Samsung → A059P | BLE | 416 | Yes | PASS |
+| Oriented JPEG, including receiver minimized during transfer | BLE | 21,034 | Yes | PASS |
+| Send Original JPEG | BLE | 690 | Yes | PASS |
+| Transparent PNG optimized to WebP | BLE | 530 | Yes | PASS |
+| Cancel before Send | Local preview | 0 | N/A | PASS |
+| Recipient rejection of animated GIF | BLE offer only | 0 | N/A | PASS |
+| Optimized large JPEG | BLE offer, Wi-Fi Direct setup attempted | 0 | No received file | FAIL |
+
+For each completed transfer, the isolated receiver held one Room attachment row and a complete private file. The sender held one matching `DELIVERED` row. The receiver file matched the sender's exact staged bytes, advertised hash and recorded length. The two documents and original JPEG also matched the generated sources. The documents reached durable delivery in approximately 7.1 and 5.0 seconds from the start of the acceptance action. The 690-byte JPEG decoded at 70 × 40. The optimized 196,484-byte JPEG shrank to 21,034 bytes, an 89.3% reduction, and decoded upright at 480 × 640. The Samsung was minimized at 8,330 bytes of recorded progress and reached verified delivery 32.6 seconds after the test started waiting in that minimized state.
+
+The transparent fixture grew from 175 to 530 bytes. The preview reported the growth and still offered Send Original. The received 80 × 40 WebP decoded with alpha values spanning 0 through 128. Canceling a separate alpha preview left the remote offer absent and the private preview directory empty. The animated GIF offered Send Original only. Rejecting it left receiver progress at zero and produced no receiver blob.
+
+The large JPEG shrank from 499,830 to 52,579 bytes, an 89.5% reduction that still required Wi-Fi Direct. Both rows recorded acceptance. They entered retry after about 29 seconds while the BLE chat remained connected. Neither handset reported a P2P group, and the authenticated replacement, TCP startup and TLS stages were not observed. There was no receiver file and no oversized BLE fallback. This isolates the failure to pre-group Wi-Fi Direct setup. The evidence did not establish whether peer discovery or Android negotiation was the underlying cause. Large-file group release after the idle timeout remains unverified because no group formed.
+
+Both isolated connected-device services reported foreground ownership. With the Samsung minimized from the conversations screen, one text arrived durably and its notification opened the correct chat. A second text arrived while the Samsung was dozing with keyguard showing. After one A059P Bluetooth interruption, a queued message resumed on the trusted BLE connection and appeared exactly once on each handset. The sender recorded `DELIVERED` and the receiver recorded `RECEIVED` for each marker. Ordinary background text produced no observed Wi-Fi Direct group. These checks cover short foreground-service operation and do not establish long-idle reliability.
+
+After the checks, both phones matched their original Bluetooth, Wi-Fi, mobile data, airplane mode and USB keep-awake settings. Both isolated services stopped and their opt-in returned to off. The original applications and their data remained intact.
+
+**Physical acceptance partial.** Receiver-side BLE files, original and optimized image integrity, consent/rejection and the focused Phase 12 checks passed. Large-file Wi-Fi Direct delivery and idle release of a formed group are still pending.
+
+## 128 KiB BLE attachment threshold
+
+The targeted JVM run passed 9 tests with 0 failed and 0 skipped. Explicit cases covered 32,768, 52,579 and 131,072 bytes over BLE, 131,073 bytes over Wi-Fi Direct, and rejection above 25 MiB. All 8 attachment integration tests passed on the API 37 emulator. They covered actual encoded-size routing, consent, digest verification, and same-ID retry and deduplication after an interrupted delivery acknowledgement. The incremental app, instrumentation and isolated APK builds passed. Lint passed with 0 errors and 12 warnings.
+
+Physical BLE retry passed from A059P to Samsung SM-M115F after updating both isolated installs. The existing 52,579-byte JPEG retained its transfer ID and hash. The receiver stored all 52,579 bytes and decoded an upright 768 × 1024 JPEG. Both phones recorded one attachment row in DELIVERED, and the receiver SHA-256 matched the sender's staged file and metadata (`403906d7d7de0af274577c4346241d2a58893cf75ba9e471eb754109c67295de`). Durable delivery was observed 269.9 seconds after starting the acceptance action. Both chats showed Bluetooth LE, and neither phone had a Wi-Fi Direct group. The temporary USB keep-awake settings were restored. Physical throughput at the full 128 KiB limit was not measured.
+
+## BLE MTU throughput comparison
+
+The focused fragmentation, GATT facade, notification queue, TLS link and attachment-policy JVM suites passed 28 tests with 0 failures or skips. Incremental standard and isolated APK builds passed. Lint reported 0 errors and 12 warnings.
+
+The comparison reused the synthetic 52,579-byte JPEG. The earlier build took 269.9 seconds through the sender's durable acknowledgement at approximately 195 B/s. It did not capture a negotiated MTU or stage timings. The updated phones reported MTUs of 247 and 517 on separate connections. The measured transfer used MTU 517 with a 244-byte application cap. On the Samsung, the offer was visible 7.393 seconds before acceptance, the first 490-byte chunk was stored 0.696 seconds after acceptance, and durable receiver storage completed after 34.643 seconds. Receiver verification and the Room commit accounted for 56 ms. The Samsung held one complete file that decoded upright at 768 × 1024 and matched the expected SHA-256. Its first 64 notification completions accounted for 7,060 value bytes and 365.758 ms of cumulative callback wait. The earlier build's fixed 20-byte fragment cap required far more serialized operations.
+
+The sender dropped off USB ADB during the comparison. Final sender acknowledgement, sender write timing and retransmission counts could not be retrieved. The receiver-side time corresponds to approximately 1,518 file bytes/s from consent to durable storage. This is a receiver-side result and the earlier timing included the sender acknowledgement. The Samsung keep-awake setting was restored. The A059P setting could not be rechecked or restored while it was absent from ADB.
+
+## Wi-Fi Direct stabilization retest
+
+The prior two-phone large-file attempt ended before group formation with zero receiver bytes and a retryable attachment. Android ERROR (0), one-sided discovery, and groups that failed to reach TCP were reported across earlier attempts. The missing PTR dependency was demonstrated in source. The evidence does not attribute every historical failure to that defect.
+
+The targeted JVM selection covers DNS-SD hint qualification, early group admission under the matching ticket, stale and unrelated group rejection, TCP introduction and framing, facade ownership and cleanup, authenticated approval and attachment integrity. Only the Samsung was visible in ADB during the latest retest. The A059P was absent after the cable was reconnected. A new two-phone transfer, receiver hash, Room commit, sender acknowledgement and idle cleanup of a formed group remain unverified. Broader Android device compatibility, observed DNS-SD reliability and group-to-TCP timing remain future physical checks.
+
+Final incremental validation passed: 36 targeted JVM tests, 0 failed and 0 skipped. Standard and isolated debug APK assembly passed. Lint reported 0 errors and 12 warnings.
+
+### Physical retest with two Samsung phones
+
+The SM-M115F and SM-A217F used the latest isolated APK. The 140,000-byte fixture initially entered retry before discovery because receiving Wi-Fi was off. With Wi-Fi temporarily enabled, both devices discovered the peer, formed a group, started TCP and authenticated the replacement. The receiver stored the first 490-byte chunk. A duplicate acceptance step in the test harness timed out and restored Wi-Fi while the transfer was still running.
+
+With that harness step corrected, the next same-ID attempt discovered the peer and reached Android connection acceptance. The SM-A217F opened its owner-side TCP listener, but Android still reported zero group members at reservation. The SM-M115F did not log a usable group route or TCP startup. The receiver listener timed out and no attachment data arrived on that attempt. Both sides retained exactly one retryable record. The receiver had no completed file and the sender had no durable acknowledgement, so this retest did not pass. Both phones' original Wi-Fi and USB keep-awake settings were restored.
+
+### Stabilization closure
+
+The first two-Samsung attempt reached authenticated TLS and stored 490 bytes before test cleanup turned Wi-Fi off. The second reached the receiver TCP listener and timed out without a usable sender route. Full large-file delivery remains unverified. A physical pass requires the receiver to store the whole file, verify SHA-256, commit the attachment, and return the authenticated acknowledgement to the sender. No additional physical attempts or builds were run for this documentation-only closure. The 36 targeted JVM tests and successful build and lint results above remain the recorded validation.
+
+## Phase 1–12 stabilization audit
+
+Baseline was main at `4c99af1` with the existing uncommitted image, 128 KiB, MTU and Wi-Fi Direct work preserved. Gradle 9.6.0 ran on Temurin Java 21 with Android minSdk 31 and compile/target SDK 37.
+
+- Consolidated JVM reports recorded 159 tests across 35 suites, with 157 passed, 0 failed and 2 skipped. The skips were the existing Windows DataStore concurrent-write and reopen-and-write diagnostics. The matching Android DataStore cases passed on the SM-A217F.
+- Incremental app and instrumentation APK assembly passed. Final lint reported 0 errors and 12 warnings. The warnings remain dependency update advisories, the existing trust-manager and disk-space advisories, missing app icon, and one existing Kotlin Android extension advisory.
+- The SM-A217F ran 34 focused Android tests covering real Room migrations, queued delivery, deletion, backup and restore, Android Keystore, attachment codec and transfer, identity and permission-history persistence. The first pass returned 33 passes and one failure. The failing Keystore assertion compared session-negotiated capabilities with certificate-only metadata. The corrected assertion checks persisted identity and negotiated capabilities separately. Its isolated rerun passed, giving passing evidence for all 34 cases.
+- The upgraded isolated Samsung pair showed the authenticated TLS label in both chats and reconnected without a fresh approval. Two synthetic text messages traveled in opposite directions. In each case one sender row reached Delivered and one receiver row contained the matching text. No new first-time approval or live Wi-Fi Direct session was required for that check.
+- Earlier physical evidence for onboarding and discovery, trust revocation and reapproval, renames, document-picker backup, deletion, short background and screen-off communication, notification routing, and file integrity was reviewed and retained in the phase sections above. Physical emoji in both directions on the current build, activity recreation during active communication, multi-peer radio scheduling, and long-idle/background permission transitions remain open checks. The attempted fresh live deletion replay did not reach the deletion actions. The earlier physical acceptance and the current persistence regressions are the available deletion evidence.
+- Complete large-file Wi-Fi Direct transfer was excluded from the audit. It remains best effort with unresolved route readiness across devices.
+
+- Fresh post-MTU physical attachment check passed. The SM-M115F encoded the generated JPEG to 52,659 bytes. The SM-A217F stored one complete matching file, decoded it upright at 768 × 1024, and recorded one delivered row. The sender recorded one matching delivered row and a durable acknowledgement over BLE. SHA-256 was `399d428aafbf83c4b966e1f29e75e0d27830b1f9920de4ce1fb6491c0ad826d8`. The test observed 56.7 seconds from the acceptance action, with 51.676 seconds in the sender's transfer loop. Device radio settings and USB keep-awake matched the prior baseline, and both isolated background services were stopped afterward.

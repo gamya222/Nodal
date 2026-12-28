@@ -481,10 +481,14 @@ internal class CommunicationRuntime @Inject constructor(
     private suspend fun connectAttachmentWifi(peer: UUID, id: UUID, hint: Long): Boolean {
         if (prepareAttachmentWifi(peer, id) == null) return false
         var connected = false
+        var failure = "Attachment Wi-Fi Direct setup ended"
         try {
             val endpoint = withTimeoutOrNull(24_000) {
-                wifiState.map { state -> state.peers.singleOrNull { it.recoveryHint == hint } }.filterNotNull().first()
-            } ?: return false
+                wifiState.map { state -> state.takeIf { it.active }?.peers?.singleOrNull { it.recoveryHint == hint } }.filterNotNull().first()
+            } ?: run {
+                failure = if (wifiState.value.active) "Wi-Fi Direct did not discover the accepting peer. Retry the attachment." else wifiState.value.status
+                return false
+            }
             if (!connection.prepareWifiSwitch(peer) || !foreground) return false
             begin(TransportEndpoint(TransportKind.WIFI_DIRECT, endpoint.id), peer)
             connected = withTimeoutOrNull(35_000) {
@@ -494,9 +498,9 @@ internal class CommunicationRuntime @Inject constructor(
             return connected
         } finally {
             if (!connected) {
-                if (connection.switchingWifi) connection.cancelWifiSwitch("Attachment Wi-Fi Direct setup ended")
+                if (connection.switchingWifi) connection.cancelWifiSwitch(failure)
                 finishAttachmentWifi(id)
-                if (attachmentOwnedWifi && !attachmentWifi.active) wifi.stop("Attachment Wi-Fi Direct setup ended")
+                if (attachmentOwnedWifi && !attachmentWifi.active) wifi.stop(failure)
             }
         }
     }

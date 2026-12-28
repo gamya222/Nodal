@@ -7,7 +7,7 @@ import java.util.UUID
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -37,11 +37,16 @@ class AndroidKeystoreTlsTest {
                 second.start()
                 first.start()
                 val observed = listOf(received.receive(), received.receive()).associateBy(TlsPeer::id)
-                assertEquals(setOf(a, b), observed.keys)
+                assertTrue("Both generated identities were authenticated", observed.keys == setOf(a, b))
+                assertTrue("Both peers negotiated the current application protocol", observed.values.all {
+                    it.contactsProtocol && it.wifiHandoffProtocol && it.deletionProtocol && it.attachmentProtocol
+                })
                 DeviceTlsIdentity().newContext(a)
                 val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                 val certificate = store.getCertificate("nodal-tls-v1-$a") as java.security.cert.X509Certificate
-                assertEquals(observed.getValue(a), tlsPeer(certificate))
+                val persisted = tlsPeer(certificate)
+                assertTrue("Reopening the identity retained its UUID and public key fingerprint",
+                    persisted.id == a && persisted.fingerprint == observed.getValue(a).fingerprint)
             }
         } finally {
             first.close()

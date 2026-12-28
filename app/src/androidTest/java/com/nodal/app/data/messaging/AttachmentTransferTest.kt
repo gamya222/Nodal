@@ -1,5 +1,6 @@
 package com.nodal.app.data.messaging
 
+import android.os.FileObserver
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
 import com.nodal.app.domain.connection.ConnectionPhase
@@ -45,6 +46,66 @@ class AttachmentTransferTest {
             pair.second.deleted(a.toString(), offer.id)
             pair.second.receive(pair.session, pair.sent.filterIsInstance<AttachmentFrame.Offer>().single())
             assertTrue(pair.receiver.messages().history(b.toString(), a.toString(), 10).first().isEmpty())
+        }
+        Unit
+    }
+
+    @Test fun optimizedFileUsesEncodedSizeAndWaitsForConsent() = runBlocking {
+        withPair { pair ->
+            val previewDirectory = File(context.cacheDir, "image-roundtrip-${UUID.randomUUID()}")
+            val images = AttachmentImages(previewDirectory)
+            val original = AttachmentImagesTest.jpegExample(640, 480)
+            val image = AttachmentSelection("photo.jpg", "image/jpeg", original.size.toLong())
+            try {
+                images.review(image, original::inputStream) {
+                    images.optimize(it)
+                }
+                assertTrue(pair.sent.isEmpty())
+                assertEquals(0, pair.wifiPreparations)
+                assertTrue(previewDirectory.listFiles().orEmpty().isEmpty())
+                val encoded = images.review(image, original::inputStream) {
+                    val optimized = images.optimize(it)
+                    val bytes = optimized.file.readBytes()
+                    println("IMAGE_MEASUREMENT JPEG threshold ${original.size} -> ${bytes.size}")
+                    assertEquals(TransportKind.WIFI_DIRECT, AttachmentPolicy.requiredTransport(original.size))
+                    assertEquals(TransportKind.BLE, AttachmentPolicy.requiredTransport(bytes.size))
+                    pair.first.send(pair.chat, optimized.selection, SendTime(10, 10, 1), optimized.file::inputStream)
+                    bytes
+                }
+                assertTrue(previewDirectory.listFiles().orEmpty().isEmpty())
+                val offer = pair.received("OFFERED")
+                assertEquals(encoded.size, offer.size)
+                assertTrue(pair.sent.all { it is AttachmentFrame.Offer })
+                assertFalse(pair.receivingDisk.file(offer.sender, offer.id).exists())
+                pair.second.accept(offer)
+                val delivered = pair.outgoing("DELIVERED")
+                val received = pair.receivingDisk.file(delivered.sender, delivered.id)
+                assertEquals(offer.id, delivered.id)
+                assertArrayEquals(encoded, received.readBytes())
+                assertTrue(AttachmentImages.verify(received, "image/jpeg"))
+                assertEquals(0, pair.wifiPreparations)
+                val retryId = UUID.randomUUID().toString()
+                pair.receivingDisk.begin(offer.sender, retryId, encoded.size)
+                val modified = encoded.copyOf().apply { this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte() }
+                pair.receivingDisk.append(offer.sender, retryId, encoded.size, 0, modified)
+                assertFalse(pair.receivingDisk.finish(offer.sender, retryId, offer.info))
+                assertFalse(pair.receivingDisk.file(offer.sender, retryId).exists())
+                val removed = CompletableDeferred<Unit>()
+                val observer = object : FileObserver(checkNotNull(received.parentFile), DELETE) {
+                    override fun onEvent(event: Int, path: String?) {
+                        if (path == received.name) removed.complete(Unit)
+                    }
+                }
+                observer.startWatching()
+                try {
+                    val dao = pair.receiver.messages()
+                    assertTrue(dao.deleteForMe(b.toString(), a.toString(), a.toString(), offer.id))
+                    pair.second.deleted(a.toString(), offer.id)
+                    assertNull(dao.attachment(a.toString(), offer.id))
+                    withTimeout(5_000) { removed.await() }
+                    assertFalse(received.exists())
+                } finally { observer.stopWatching() }
+            } finally { previewDirectory.deleteRecursively() }
         }
         Unit
     }

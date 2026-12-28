@@ -347,7 +347,7 @@ internal class BleConnectionFacade(
             coordinator.failed("Both devices requested a connection. Retry from one device.")
             server.disconnectPeer(peer)
         }
-        val queued = server.transmit(peer, ControlFragments.split(reply, 20, nextMessage())) {
+        val queued = server.transmit(peer, ControlFragments.split(reply, server.fragmentCapacity(peer), nextMessage())) {
             scope.launch { finish() }
         }
         if (!queued) finish()
@@ -392,9 +392,9 @@ internal class BleConnectionFacade(
     fun unavailable(reason: String) { generation.incrementAndGet(); coordinator.failed(reason); client.close(); serverPeer = null }
 
     private inner class ClientTransport : ConnectionTransport {
-        override fun send(frame: ByteArray): Boolean = ControlFragments.split(frame, 20, nextMessage()).all(client::send)
+        override fun send(frame: ByteArray): Boolean = ControlFragments.split(frame, client.fragmentCapacity, nextMessage()).all(client::send)
         override fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean {
-            val fragments = ControlFragments.split(frame, 20, nextMessage())
+            val fragments = ControlFragments.split(frame, client.fragmentCapacity, nextMessage())
             return fragments.dropLast(1).all(client::send) &&
                 client.sendTerminal(fragments.last()) { success -> scope.launch { finished(success) } }
         }
@@ -404,11 +404,11 @@ internal class BleConnectionFacade(
         }
     }
     private inner class ServerTransport(private val peer: String) : ConnectionTransport {
-        override fun send(frame: ByteArray): Boolean = server.transmit(peer, ControlFragments.split(frame, 20, nextMessage())) { success ->
+        override fun send(frame: ByteArray): Boolean = server.transmit(peer, ControlFragments.split(frame, server.fragmentCapacity(peer), nextMessage())) { success ->
             if (!success && serverPeer == peer) coordinator.failed("Control notification failed")
         }
         override fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean =
-            server.transmit(peer, ControlFragments.split(frame, 20, nextMessage()), finished)
+            server.transmit(peer, ControlFragments.split(frame, server.fragmentCapacity(peer), nextMessage()), finished)
         override fun close() {
             if (serverPeer == peer) {
                 serverPeer = null

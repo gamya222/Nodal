@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import java.util.UUID
 
 internal object AttachmentPolicy {
-    const val BLE_LIMIT = 32 * 1024
+    const val BLE_LIMIT = 128 * 1024
     const val MAX_BYTES = 25 * 1024 * 1024
     const val WIFI_IDLE_MS = 60_000L
     val types = setOf("image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf", "text/plain",

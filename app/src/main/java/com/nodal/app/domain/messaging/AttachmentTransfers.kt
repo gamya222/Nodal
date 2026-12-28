@@ -38,6 +38,11 @@ internal class AttachmentTransfers(
     private val wifiFinished: (UUID) -> Unit,
 ) {
     private companion object { const val WRITE_MS = 20_000L }
+    private fun trace(message: String) {
+        if (com.nodal.app.BuildConfig.DEBUG) android.util.Log.d("NodalBleRate", message)
+    }
+    private fun elapsed(started: Long) = (System.nanoTime() - started) / 1_000_000
+
 
     private data class Link(val session: UUID, val owner: String, val peer: UUID, val fingerprint: String, val transport: TransportKind)
     private data class Incoming(val session: UUID, val sender: String, val id: String, var offset: Int = 0)
@@ -134,6 +139,7 @@ internal class AttachmentTransfers(
                     info.name, info.mime, info.size, info.sha256, "OFFERED", available = true)
                 val message = message(row, time.wall, fingerprint).copy(sendElapsed = time.elapsed, sendBoot = time.boot)
                 check(messages.createAttachment(conversation, message, row)) { "Too many queued attachments." }
+                trace("offer stored bytes=${info.size}")
             } finally {
                 withContext(NonCancellable + Dispatchers.IO) {
                     if (messages.attachment(conversation.owner, id)?.available != true) disk.remove(conversation.owner, id)
@@ -143,6 +149,7 @@ internal class AttachmentTransfers(
     }
 
     suspend fun accept(record: AttachmentRecord) {
+        trace("accept action bytes=${record.size}")
         require(record.owner == local()?.toString() && record.sender == record.peer)
         require(pin(UUID.fromString(record.peer)) == messagePin(record)) { "Contact trust changed." }
         require(withContext(Dispatchers.IO) { disk.hasSpace(record.size) }) { "Not enough space for this attachment." }
@@ -306,6 +313,7 @@ internal class AttachmentTransfers(
                 frame.info.name, frame.info.mime, frame.info.size, frame.info.sha256, "OFFERED")
             if (!messages.createAttachment(Conversation(active.owner, active.peer.toString(), name),
                     message(row, frame.created, active.fingerprint), row)) sendFrame(active, AttachmentFrame.Signal(frame.id, Op.FAIL))
+            else trace("offer received bytes=${row.size}")
             return
         }
         val row = (fromLocal ?: fromPeer) ?: return
@@ -324,6 +332,7 @@ internal class AttachmentTransfers(
                 val offset = diskLock.withLock { withContext(Dispatchers.IO) {
                     disk.append(row.sender, row.id, row.size, frame.offset, frame.bytes)
                 } }
+                if (run.offset == 0) trace("receiver first chunk stored bytes=${frame.bytes.size}")
                 run.offset = offset
                 if (offset == row.size || offset - row.progress >= 8192) update(row, "TRANSFERRING", offset)
                 sendFrame(active, AttachmentFrame.Progress(frame.id, offset))
@@ -348,13 +357,17 @@ internal class AttachmentTransfers(
                 Op.COMPLETE -> if (!outgoing) {
                     if (row.state == "DELIVERED" && row.available) { reply(active, row); return }
                     val run = incoming?.takeIf { it.session == session && it.id == row.id && it.sender == row.sender } ?: return
+                    val verifyStarted = System.nanoTime()
                     val saved = diskLock.withLock {
                         if (run.offset != row.size || !withContext(Dispatchers.IO) { disk.finish(row.sender, row.id, row.info) }) false
                         else if (link(session) == active && update(row, "DELIVERED", row.size, true)) true
                         else { withContext(Dispatchers.IO) { disk.remove(row.sender, row.id) }; false }
                     }
                     incoming = null
-                    if (saved) sendFrame(active, AttachmentFrame.Signal(frame.id, Op.DELIVERED)) else failIncoming(active, row, frame.id)
+                    if (saved) {
+                        trace("receiver verified and stored bytes=${row.size} verify_commit_ms=${elapsed(verifyStarted)}")
+                        sendFrame(active, AttachmentFrame.Signal(frame.id, Op.DELIVERED))
+                    } else failIncoming(active, row, frame.id)
                     wifiFinished(frame.id)
                 }
                 Op.DELIVERED -> if (outgoing && row.state in setOf("AWAITING", "TRANSFERRING", "ACCEPTED", "RETRY")) {
@@ -418,6 +431,7 @@ internal class AttachmentTransfers(
             if (!original.available || messagePin(original) != active.fingerprint || !update(original, "TRANSFERRING")) return
             exchange = pending
             if (active.transport == TransportKind.WIFI_DIRECT) wifiNeeded(active.peer, id)
+            val started = System.nanoTime()
             if (!request(active, AttachmentFrame.Signal(id, Op.START), pending, 0)) return
             if (messages.attachment(original.sender, original.id)?.state == "DELIVERED") return
             val source = withContext(Dispatchers.IO) { RandomAccessFile(disk.file(original.sender, original.id), "r") }
@@ -429,10 +443,15 @@ internal class AttachmentTransfers(
                     val bytes = ByteArray(minOf(AttachmentFrame.CHUNK_BYTES, original.size - offset))
                     withContext(Dispatchers.IO) { source.readFully(bytes) }
                     if (!request(active, AttachmentFrame.Chunk(id, offset, bytes), pending, offset + bytes.size)) return
+                    if (offset == 0) trace("first chunk confirmed ms=${elapsed(started)} transport=${active.transport}")
                     offset += bytes.size
                     if (offset == original.size || offset - current.progress >= 8192) update(current, "TRANSFERRING", offset)
                 }
-                request(active, AttachmentFrame.Signal(id, Op.COMPLETE), pending, null)
+                trace("last chunk confirmed bytes=$offset data_ms=${elapsed(started)}")
+                val finalStarted = System.nanoTime()
+                if (request(active, AttachmentFrame.Signal(id, Op.COMPLETE), pending, null)) {
+                    trace("durable reply confirmed final_ms=${elapsed(finalStarted)} total_ms=${elapsed(started)}")
+                }
             } finally { withContext(NonCancellable + Dispatchers.IO) { source.close() } }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { errorState.value = "The attachment source could not be read." }
@@ -453,7 +472,8 @@ internal class AttachmentTransfers(
     }
 
     private suspend fun request(active: Link, frame: AttachmentFrame, exchange: Exchange, offset: Int?): Boolean {
-        repeat(2) {
+        repeat(2) { attempt ->
+            if (attempt != 0) trace("attachment progress timeout, retransmitting once")
             if (!sendFrame(active, frame)) return false
             val result = withTimeoutOrNull(WRITE_MS) {
                 while (true) {

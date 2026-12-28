@@ -50,6 +50,16 @@ class AttachmentProtocolTest {
         assertNull(AttachmentFrame.decode(AttachmentFrame.encode(offer).dropLast(1).toByteArray()))
     }
 
+    @Test fun attachmentTransportUses128KiBBoundary() {
+        for (size in listOf(32_768, 52_579, 131_072)) {
+            assertEquals(TransportKind.BLE, AttachmentPolicy.requiredTransport(size))
+            assertTrue(AttachmentPolicy.allowed(size, TransportKind.BLE))
+        }
+        assertEquals(TransportKind.WIFI_DIRECT, AttachmentPolicy.requiredTransport(131_073))
+        assertFalse(AttachmentPolicy.allowed(131_073, TransportKind.BLE))
+        assertEquals(25 * 1024 * 1024, AttachmentPolicy.MAX_BYTES)
+    }
+
     @Test fun stageVerifyDuplicateAndRejectCorruptContent() = runBlocking {
         val root = Files.createTempDirectory("nodal-attachment-test").toFile()
         try {

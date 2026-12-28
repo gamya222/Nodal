@@ -234,3 +234,41 @@ Android 12 and later require Nearby Devices Bluetooth grants. The service declar
 Minimized and screen-off operation is best effort while the service remains alive. Doze, permission changes, Android's task controls and manufacturer battery policies may delay or terminate communication. After process death or force-stop, reopen Nodal to reconstruct the runtime from local settings, recheck Bluetooth and authenticate again. No live endpoints or transport handles are saved. Wi-Fi Direct remains foreground-only. Leaving the UI releases Nodal-owned groups and interrupted transfers can retry with their existing IDs. A consented small BLE transfer can continue when the same service-owned session survives. No Room or backup schema change was needed.
 
 Android references include [background BLE guidance](https://developer.android.com/develop/connectivity/bluetooth/ble/background), [foreground service types](https://developer.android.com/develop/background-work/services/fgs/service-types), [foreground-service launch restrictions](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start), and [notification permission](https://developer.android.com/develop/ui/views/notifications/notification-permission).
+
+## Optional image optimization for attachments
+
+The picker snapshots a supported image into an app-private cache and shows its actual size. Optimization requires an explicit action. It decodes through Android ImageDecoder, applies the encoded orientation, and resizes the longest edge to at most 1,600 pixels without upscaling. Android encodes photos picked as JPEG at quality 82, opaque WebP at quality 80, and PNG or images with transparency as lossless WebP. Lossless encoding preserves the resulting pixels after any resize and sRGB conversion. Re-encoding drops source metadata such as location and the EXIF orientation tag. Original sending preserves the source bytes. Animated images stay in their original format.
+
+The preview shows the resulting image and both byte counts, even when the optimized result is larger. There is no target-size quality loop. One review owns the cache files and releases them on cancellation, failure or after ordinary attachment staging. The next review clears files left by process termination. Local sources and encoded copies are capped at 25 MiB each. The decoder checks the reported MIME type and rejects malformed images, sides above 8,192 pixels or rasters above 24 million pixels before allocating the target bitmap. Previews have a 320-pixel longest edge.
+
+The sender stages only the selected byte stream as an attachment. On receipt, Nodal checks the exact encoded size and SHA-256 and validates image decoding before publishing the attachment. Preview and export use that verified file. The receiver does not need the source image. Room, backups and the wire format retain the existing MIME, name, byte count, hash and transfer ID. The existing TLS session and recipient consent remain required. BLE eligibility uses the final encoded size through 32 KiB. Larger attachments still follow the existing Wi-Fi Direct path after consent. Optimization does not change Wi-Fi Direct discovery or group setup.
+
+See [Android ImageDecoder](https://developer.android.com/reference/android/graphics/ImageDecoder) and [Android bitmap compression formats](https://developer.android.com/reference/android/graphics/Bitmap.CompressFormat).
+
+## BLE attachment limit raised to 128 KiB
+
+The shared transport policy now allows attachments through 131,072 bytes over BLE. Larger files through 25 MiB still require Wi-Fi Direct. The size is the final staged byte count, including any image encoding. Both peers need the updated limit for BLE files above the earlier 32 KiB ceiling. The wire format and image encoding are unchanged.
+
+An attachment still waits for consent, then sends one bounded chunk at a time and waits for its progress acknowledgement before submitting another. This leaves text and control writes opportunities between chunks and preserves GATT sequencing. The fixed chunk size, TLS, file verification, retry and durable delivery semantics are unchanged.
+
+## BLE attachment throughput
+
+The previous BLE path capped every control fragment at 20 bytes despite Android's MTU negotiation API. The four-byte fragment header left 16 bytes of framed TLS data per serialized GATT operation. The client now requests an MTU before service discovery. A refused request or failure callback retains the default 23-byte MTU. A missing callback ends the connection through the setup timeout so discovery never overlaps an outstanding MTU request. Both roles use their confirmed MTU minus the three-byte ATT overhead, capped at 244 bytes. Balanced fragments preserve compatibility with the previous receiver's frame-size estimate. Reassembly enforces the actual cumulative frame bound.
+
+Writes and notifications remain callback-serialized. Attachment chunks and progress acknowledgements remain bounded, leaving text and control writes opportunities between chunks. No connection-priority override was needed for this change. Debug diagnostics report timing, byte counts, MTU and retransmission events without logging file contents, names or keys. The 128 KiB and 25 MiB limits, TLS, consent, SHA-256 and durable acknowledgement remain intact. See the [Android MTU API](https://developer.android.com/reference/android/bluetooth/BluetoothGatt#requestMtu(int)).
+
+## Wi-Fi Direct discovery and handoff stabilization
+
+Previously, the DNS-SD TXT callback could supply a valid recovery hint but could not publish an endpoint until Android also delivered a PTR service callback. A fully qualified Nodal TXT record with a valid hint now creates or updates the endpoint on its own. A later PTR merges at the same platform address. Addresses still come from Android Wi-Fi Direct, and an endpoint hint does not authorize a session. The receiving device can arm an authenticated incoming handoff once it has registered its local service, even if it cannot discover the sender. Existing ticket, single-member and pinned TLS checks continue to gate the replacement.
+
+Discovery startup retries Android BUSY or ERROR at most twice with bounded backoff. A connection request is not replayed automatically because Android can already be negotiating or waiting for approval. Failures report the discovery or request stage and Android error code where available. The attachment chat displays the Wi-Fi Direct state, including group formation and TCP readiness, while authenticated attachment delivery remains gated by the approved session. Cleanup still identifies Nodal-owned groups before removal. See the [Android WifiP2pManager API](https://developer.android.com/reference/android/net/wifi/p2p/WifiP2pManager).
+
+### Stabilization closure
+
+Wi-Fi Direct attachment delivery is best effort. The sender rechecks group state after Android accepts the request, on group-change broadcasts, and during bounded setup. It requires a matching group member, connection information and a local interface address before opening TCP. Callbacks are scoped to the active discovery run, route and link. The receiver opening a provisional listener does not establish sender readiness. The latest evidence did not show which sender prerequisite failed or that Nodal discarded a valid current callback. No additional transport change is justified by that evidence.
+
+Future work includes broader Android device coverage and targeted diagnostics for sender group membership and interface readiness if a reproducible failure warrants another capture.
+
+## Stabilization audit security status
+
+The chat status now follows the coordinator's authenticated session state. An authenticated open chat shows its TLS status. The earlier static development label incorrectly suggested that authenticated traffic was unencrypted. This changes presentation only. The Keystore regression independently asserts persisted UUID and fingerprint, and verifies the application capabilities negotiated on the live TLS link.

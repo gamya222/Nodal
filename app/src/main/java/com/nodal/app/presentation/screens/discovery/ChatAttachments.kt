@@ -9,6 +9,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -19,11 +21,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import com.nodal.app.data.messaging.AttachmentRecord
 import com.nodal.app.data.messaging.AttachmentSelection
+import com.nodal.app.data.messaging.ImagePreview
+import com.nodal.app.domain.connection.TransportKind
 import com.nodal.app.data.messaging.Conversation
 import com.nodal.app.domain.messaging.AttachmentPolicy
 import com.nodal.app.domain.messaging.SendTime
 import com.nodal.app.presentation.permissions.rememberRuntimePermissionRequester
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
 @Composable
@@ -41,66 +46,137 @@ internal fun AttachmentWifiPermissions(vm: CommunicationRuntime) {
     }
 }
 
+private enum class AttachmentAction { OPTIMIZE, SEND_ORIGINAL, SEND_OPTIMIZED }
+
 @Composable
 internal fun AttachmentPicker(vm: CommunicationRuntime, conversation: Conversation, enabled: Boolean, time: () -> SendTime) {
     var picker by rememberSaveable { mutableStateOf(false) }
     var chosen by rememberSaveable(conversation.peer) { mutableStateOf<String?>(null) }
     var selection by remember { mutableStateOf<AttachmentSelection?>(null) }
-    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var original by remember { mutableStateOf<ImagePreview?>(null) }
+    var optimized by remember { mutableStateOf<ImagePreview?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var staging by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    var working by remember { mutableStateOf<AttachmentAction?>(null) }
+    val actions = remember(chosen) { Channel<AttachmentAction>(Channel.RENDEZVOUS) }
+    val sendTime by rememberUpdatedState(time)
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> chosen = uri?.toString() }
     val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> chosen = uri?.toString() }
-    LaunchedEffect(chosen) {
+
+    LaunchedEffect(chosen, vm, conversation.owner, conversation.peer) {
         selection = null
-        preview = null
+        original = null
+        optimized = null
         error = null
+        working = null
         val uri = chosen?.let(Uri::parse) ?: return@LaunchedEffect
         try {
             val inspected = vm.attachmentFiles.inspect(uri)
-            selection = inspected
-            if (inspected.mime.startsWith("image/")) preview = vm.attachmentFiles.thumbnail { vm.attachmentFiles.source(uri) }
-        } catch (e: CancellationException) { throw e }
-        catch (e: IllegalArgumentException) { error = e.message ?: "This file is unsupported." }
-        catch (_: Exception) { error = "The selected file is unavailable or unsupported." }
+            suspend fun review(image: ImagePreview?) {
+                original = image
+                selection = image?.selection ?: inspected
+                for (action in actions) {
+                    working = action
+                    error = null
+                    try {
+                        if (action == AttachmentAction.OPTIMIZE) {
+                            optimized = vm.attachmentFiles.images.optimize(checkNotNull(image))
+                        } else {
+                            val selectedImage = if (action == AttachmentAction.SEND_OPTIMIZED) checkNotNull(optimized) else image
+                            vm.attachments.send(conversation, selectedImage?.selection ?: inspected, sendTime()) {
+                                selectedImage?.file?.inputStream() ?: vm.attachmentFiles.source(uri)
+                            }
+                            chosen = null
+                            return
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IllegalArgumentException) {
+                        error = e.message ?: "This attachment is unsupported."
+                    } catch (_: Exception) {
+                        error = if (action == AttachmentAction.OPTIMIZE) "Could not optimize this image. You can still send the original."
+                        else "Could not stage the attachment. Check file access, contact trust, and storage."
+                    } finally {
+                        working = null
+                    }
+                }
+            }
+            if (inspected.mime.startsWith("image/")) {
+                vm.attachmentFiles.images.review(inspected, { vm.attachmentFiles.source(uri) }, ::review)
+            } else {
+                review(null)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalArgumentException) {
+            error = e.message ?: "This file is unsupported."
+        } catch (_: Exception) {
+            error = "The selected file is unreadable or unsupported."
+        }
     }
-    TextButton(onClick = { picker = true }, enabled = enabled && !staging) { Text("Attach") }
+
+    TextButton(onClick = { picker = true }, enabled = enabled && chosen == null) { Text("Attach") }
     if (picker) AlertDialog(onDismissRequest = { picker = false }, title = { Text("Select an attachment") },
         text = { Text("Images and supported documents up to 25 MiB.") },
         confirmButton = { TextButton(onClick = { picker = false; photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) { Text("Photos") } },
         dismissButton = { TextButton(onClick = { picker = false; document.launch(AttachmentPolicy.types.toTypedArray()) }) { Text("Documents") } })
-    val uri = chosen?.let(Uri::parse)
     val selected = selection
-    if (uri != null) AlertDialog(onDismissRequest = { if (!staging) chosen = null }, title = { Text("Send attachment?") },
+    val result = optimized
+    val source = original
+    val shown = result ?: source
+    val sending = working == AttachmentAction.SEND_ORIGINAL || working == AttachmentAction.SEND_OPTIMIZED
+    if (chosen != null) AlertDialog(onDismissRequest = { if (!sending) chosen = null }, title = { Text("Send attachment?") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                preview?.let { Image(it.asImageBitmap(), contentDescription = "Selected image preview", modifier = Modifier.heightIn(max = 160.dp)) }
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                shown?.let {
+                    Image(it.bitmap.asImageBitmap(),
+                        contentDescription = if (result == null) "Original image preview" else "Optimized image preview",
+                        modifier = Modifier.heightIn(max = 150.dp))
+                }
                 selected?.let {
                     Text(it.name)
-                    Text(it.mime)
-                    Text(it.size?.let(::attachmentSize) ?: "Size will be checked when you send")
-                    if ((it.size ?: 0) > AttachmentPolicy.BLE_LIMIT) Text("Wi-Fi Direct starts after the recipient accepts.")
+                    if (source != null) Text("Original · ${attachmentSize(checkNotNull(it.size))}")
+                    else Text(it.size?.let(::attachmentSize) ?: "Size will be checked when you send")
+                    result?.let { image ->
+                        Text("Optimized · ${attachmentSize(checkNotNull(image.selection.size))}")
+                        if (checkNotNull(image.selection.size) >= checkNotNull(it.size)) {
+                            Text("The optimized file is no smaller than the original.")
+                        }
+                        Text("Send Original · ${transportDescription(it.size)}")
+                    }
+                    val finalSize = (result?.selection ?: it).size
+                    finalSize?.let { size -> Text(transportDescription(size)) }
                 }
+                if (source?.canOptimize == true && result == null) {
+                    Text("Optimization may resize the image and reduce quality.")
+                    TextButton(enabled = working == null, onClick = { actions.trySend(AttachmentAction.OPTIMIZE) }) {
+                        Text(if (working == AttachmentAction.OPTIMIZE) "Optimizing…" else "Optimize image")
+                    }
+                }
+                if (result != null) TextButton(enabled = enabled && working == null,
+                    onClick = { actions.trySend(AttachmentAction.SEND_ORIGINAL) }) { Text("Send Original") }
                 if (selected == null && error == null) Text("Reading file details…")
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
-        confirmButton = { TextButton(onClick = {
-            if (selected != null) {
-                staging = true
-                val sentAt = time()
-                scope.launch {
-                    try { vm.attachments.send(conversation, selected, sentAt) { vm.attachmentFiles.source(uri) }; chosen = null }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: IllegalArgumentException) { error = e.message ?: "The file cannot be sent." }
-                    catch (_: Exception) { error = "Could not stage the attachment. Check file access, contact trust, and storage." }
-                    finally { staging = false }
-                }
+        confirmButton = {
+            TextButton(
+                onClick = { actions.trySend(if (result == null) AttachmentAction.SEND_ORIGINAL else AttachmentAction.SEND_OPTIMIZED) },
+                enabled = enabled && selected != null && working == null,
+            ) {
+                Text(when {
+                    sending -> "Preparing…"
+                    result != null -> "Send Optimized Image"
+                    source != null -> "Send Original"
+                    else -> "Send"
+                })
             }
-        }, enabled = enabled && selected != null && !staging) { Text(if (staging) "Preparing…" else "Send") } },
-        dismissButton = { TextButton(onClick = { chosen = null }, enabled = !staging) { Text("Cancel") } })
+        },
+        dismissButton = { TextButton(onClick = { chosen = null }, enabled = !sending) { Text("Cancel") } })
 }
+
+private fun transportDescription(size: Long): String =
+    if (AttachmentPolicy.requiredTransport(size.toInt()) == TransportKind.BLE) "Eligible for Bluetooth LE."
+    else "Wi-Fi Direct starts after the recipient accepts."
 
 @Composable
 internal fun AttachmentMessage(vm: CommunicationRuntime, row: AttachmentRecord, senderName: String, trusted: Boolean, onError: (String) -> Unit) {
@@ -120,7 +196,7 @@ internal fun AttachmentMessage(vm: CommunicationRuntime, row: AttachmentRecord, 
     LaunchedEffect(row.id, row.available) {
         thumb = null
         if (row.available && row.mime.startsWith("image/")) {
-            try { thumb = vm.attachmentFiles.thumbnail { vm.attachmentFiles.disk.file(row.sender, row.id).inputStream() } }
+            try { thumb = vm.attachmentFiles.thumbnail(row) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { }
         }

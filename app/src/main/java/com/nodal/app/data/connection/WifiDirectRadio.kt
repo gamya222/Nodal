@@ -68,6 +68,11 @@ internal class WifiDirectGroupAdmission<T> {
     }
 }
 
+internal fun nodalWifiHint(name: String, record: String?): Long? {
+    if (!name.trimEnd('.').equals("Nodal-v1._nodal._tcp.local", ignoreCase = true)) return null
+    return record?.takeIf { it.length == 16 }?.toULongOrNull(16)?.toLong()
+}
+
 internal interface WifiDirectReplacementLink : ConnectionTransport {
     fun confirmReplacement(ticket: UUID)
 }
@@ -116,6 +121,8 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
         var baselineChecked = false
         var servicesCleared = false
         var discovering = false
+        var advertisingReady = false
+        var discoveryRetry: Job? = null
         var readingGroup = false
         val peers = linkedMapOf<String, Peer>()
         val txtHints = linkedMapOf<String, Long>()
@@ -166,7 +173,7 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
 
     fun prepareIncomingHandoff(ticket: UUID): Boolean {
         val run = current ?: return false
-        if (!run.discovering || run.selection != null || run.link != null || run.route != null ||
+        if (!run.advertisingReady || run.selection != null || run.link != null || run.route != null ||
             !run.admission.prepare(ticket)) return false
         trace("Discovery run armed for incoming replacement")
         return true
@@ -262,27 +269,19 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
             manager.setDnsSdResponseListeners(channel, { instance, type, device ->
                 if (current === run && run.discovering && instance.equals(INSTANCE, true) &&
                     type.trimEnd('.').lowercase(java.util.Locale.ROOT) in setOf(SERVICE, "$SERVICE.local")) {
-                    val now = SystemClock.elapsedRealtime()
-                    run.peers.entries.removeAll { now - it.value.seen >= DISCOVERY_MS }
-                    if (device.deviceAddress in run.peers || run.peers.size < 64) {
-                        val id = run.peers[device.deviceAddress]?.id ?: ++nextPeer
-                        run.peers[device.deviceAddress] = Peer(id, now)
-                        publishPeers(run)
-                        if (run.route == null) inspectGroup(run)
-                    }
+                    observePeer(run, device.deviceAddress)
                 }
             }, { name, records, device ->
-                if (current === run && run.discovering && name.trimEnd('.').equals("$INSTANCE.$SERVICE.local", true)) {
-                    val hint = records["r"]?.takeIf { it.length == 16 }?.toULongOrNull(16)?.toLong()
-                    if (hint != null && (device.deviceAddress in run.txtHints || run.txtHints.size < 64)) {
-                        run.txtHints[device.deviceAddress] = hint
-                        if (device.deviceAddress in run.peers) publishPeers(run)
-                    }
+                if (current === run && run.discovering) {
+                    val hint = nodalWifiHint(name, records["r"])
+                    // Android may deliver the qualified TXT record without the PTR callback.
+                    if (hint != null) observePeer(run, device.deviceAddress, hint)
                 }
             })
             val txt = run.recoveryHint?.let { mapOf("r" to it.toULong().toString(16).padStart(16, '0')) }.orEmpty()
             manager.addLocalService(channel, WifiP2pDnsSdServiceInfo.newInstance(INSTANCE, SERVICE, txt),
                 action(run, "Could not advertise Nodal over Wi-Fi Direct") {
+                    run.advertisingReady = true
                     manager.addServiceRequest(channel, WifiP2pDnsSdServiceRequest.newInstance(SERVICE),
                         action(run, "Could not register Wi-Fi Direct service discovery") {
                             manager.addServiceRequest(channel, WifiP2pDnsSdServiceRequest.newInstance(INSTANCE, SERVICE),
@@ -297,21 +296,60 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
         catch (_: RuntimeException) { stop("Wi-Fi Direct discovery failed") }
     }
 
+    private fun observePeer(run: Run, address: String, hint: Long? = null) {
+        val now = SystemClock.elapsedRealtime()
+        run.peers.entries.removeAll { (peer, entry) ->
+            (now - entry.seen >= DISCOVERY_MS).also { if (it) run.txtHints.remove(peer) }
+        }
+        val previous = run.peers[address]
+        if (previous == null && run.peers.size >= 64) return
+        run.peers[address] = Peer(previous?.id ?: ++nextPeer, now)
+        if (hint != null) run.txtHints[address] = hint
+        if (previous == null || hint != null && state.value.peers.none { it.id == previous.id && it.recoveryHint == hint }) {
+            trace("Compatible DNS-SD endpoint observed; hint available=${run.txtHints.containsKey(address)}")
+        }
+        publishPeers(run)
+        if (run.route == null) inspectGroup(run)
+    }
+
     private fun publishPeers(run: Run) {
         mutable.value = mutable.value.copy(peers = run.peers.map { (address, peer) ->
             WifiDirectPeer(peer.id, "Wi-Fi Direct peer ${peer.id}", run.txtHints[address])
         })
     }
 
-    private fun discover(run: Run) {
+    private fun discover(run: Run, attempt: Int = 0) {
         run.discovering = true
+        if (current !== run) return
         try {
-            run.manager.discoverServices(run.channel, action(run, "Could not start Wi-Fi Direct discovery. Check Wi-Fi and Location settings.") {
-                if (run.selection == null && run.link == null) {
-                    mutable.value = mutable.value.copy(status = "Discovering Nodal Wi-Fi Direct peers")
+            run.manager.discoverServices(run.channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (current === run && run.discovering && run.selection == null && run.link == null) {
+                        mutable.value = mutable.value.copy(status = "Discovering Nodal Wi-Fi Direct peers")
+                        trace("DNS-SD discovery started")
+                    }
+                }
+                override fun onFailure(reason: Int) {
+                    if (current !== run || !run.discovering || run.selection != null || run.link != null) return
+                    trace("DNS-SD start failed; Android code=$reason attempt=${attempt + 1}")
+                    if (attempt < 2 && (reason == WifiP2pManager.BUSY || reason == WifiP2pManager.ERROR)) {
+                        mutable.value = mutable.value.copy(status = "Android delayed Wi-Fi Direct discovery. Retrying…")
+                        run.discoveryRetry = run.scope.launch {
+                            delay(750L shl attempt)
+                            if (current === run && run.discovering && run.selection == null &&
+                                run.link == null && run.admission.ticket == null) discover(run, attempt + 1)
+                        }
+                    } else {
+                        // Keep our advertisement available for a prepared incoming connection.
+                        mutable.value = mutable.value.copy(status = "Wi-Fi Direct discovery failed (Android code $reason)")
+                    }
                 }
             })
-        } catch (_: SecurityException) { stop("Wi-Fi Direct permission is unavailable") }
+        } catch (_: SecurityException) {
+            stop("Wi-Fi Direct permission is unavailable")
+        } catch (_: RuntimeException) {
+            stop("Wi-Fi Direct discovery could not start")
+        }
     }
 
     fun request(id: Long): Boolean {
@@ -328,6 +366,7 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
         try {
             val config = peerConfig(peer)
             run.manager.connect(run.channel, config, action(run, "Wi-Fi Direct connection request failed") {
+                trace("Android accepted Wi-Fi Direct connection request")
                 inspectGroup(run)
             })
         } catch (_: SecurityException) {
@@ -441,10 +480,12 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
         val run = current ?: return
         current = null
         run.deadline?.cancel()
+        run.discoveryRetry?.cancel()
         run.availability?.cancel()
         run.link?.tcp?.close()
         run.receiver?.let { context.unregisterReceiver(it) }
         mutable.value = WifiDirectState(reason)
+        trace("Wi-Fi Direct run ended: $reason")
         val manager = run.manager
         val channel = run.channel
         val ownedRoute = run.route?.takeIf { it.owned }
@@ -515,7 +556,7 @@ internal class WifiDirectRadio @Inject constructor(@ApplicationContext private v
 
     private fun action(run: Run, failure: String, success: () -> Unit) = object : WifiP2pManager.ActionListener {
         override fun onSuccess() = platform(run, success)
-        override fun onFailure(reason: Int) { if (current === run) stop(failure) }
+        override fun onFailure(reason: Int) { if (current === run) stop("$failure (Android code $reason)") }
     }
 
     private fun hasPermission(): Boolean {

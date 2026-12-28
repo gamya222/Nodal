@@ -98,3 +98,39 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 - Newly stored authenticated text can post a generic notification. Optional previews default off, a tap opens the matching conversation, and duplicate packets and resumed chats do not produce extra notifications.
 - Background operation is best effort. Reopen Nodal after process death or force-stop. Wi-Fi Direct remains foreground-only. Room and backup payload versions are unchanged.
 - All 55 targeted JVM tests passed, along with incremental debug assembly, test APK assembly and lint. Android instrumentation execution and physical acceptance are pending. See [Phase 12 validation](docs/TESTING.md#phase-12-background-communication).
+
+## Optional attachment image optimization
+
+- Users can send a supported image unchanged or explicitly optimize it and review both byte counts. Android encodes JPEG and WebP locally and previews the verified encoded file on receipt. Animated images keep their original format.
+- The existing 32 KiB BLE threshold and 25 MiB maximum apply to the file selected for sending. TLS, recipient consent, SHA-256, durable acknowledgements, deletion, retry and backup metadata use the existing attachment pipeline.
+- Ten targeted JVM tests and 12 API 37 emulator tests passed. Incremental APK builds and lint passed. Two-device acceptance is pending. See [measurements and validation](docs/TESTING.md#optional-attachment-image-optimization).
+
+## Combined physical acceptance
+
+- The A059P and Samsung SM-M115F used isolated installations. Normal BLE attachments passed in both directions with verified receiver files, matching SHA-256 and one matching Room row per phone.
+- The optimized JPEG crossed below the BLE threshold and completed with the receiver minimized. The receiver decoded the expected orientation. Original and transparent image checks, preview cancellation and recipient rejection passed.
+- The foreground services delivered text while minimized and while the receiver was dozing at the lock screen. The notification opened the correct chat, and one queued message after a Bluetooth interruption arrived exactly once.
+- The large Wi-Fi Direct test remained retryable with zero received bytes. Setup stopped before group formation, TCP or TLS. Physical acceptance is partial. See the [two-phone results](docs/TESTING.md#combined-physical-acceptance-for-phase-11-phase-12-and-image-optimization).
+
+## BLE attachment threshold
+
+- BLE eligibility now extends through 128 KiB of final encoded data. Larger attachments through 25 MiB still use Wi-Fi Direct. Existing BLE chunk pacing, text delivery, recipient consent and integrity checks remain in place.
+- Nine targeted JVM tests and eight emulator integration tests passed. Incremental builds and lint passed. See [threshold validation](docs/TESTING.md#128-kib-ble-attachment-threshold).
+- The previously retryable 52,579-byte JPEG passed two-phone BLE delivery in about 4 minutes 30 seconds, with the original transfer ID, matching SHA-256, receiver decoding and a durable acknowledgement.
+
+## BLE throughput
+
+- GATT fragmentation uses the confirmed MTU up to a 244-byte value while preserving callback pacing and attachment acknowledgement. The 52,579-byte comparison file reached verified receiver storage in 34.643 seconds after acceptance. Sender acknowledgement verification is pending because USB ADB lost the A059P.
+- All 28 targeted JVM tests passed. Incremental builds and lint passed. See [comparison and limitations](docs/TESTING.md#ble-mtu-throughput-comparison).
+
+## Wi-Fi Direct stabilization
+
+- Qualified Nodal TXT responses can publish a peer even when Android omits the PTR callback. The receiving side can arm an authenticated handoff once its advertisement is registered. Temporary discovery failures get bounded retries, and the attachment chat shows the Wi-Fi Direct setup stage.
+- Two-phone delivery verification remains pending. The Samsung was authorized in ADB and the A059P was absent. See [stabilization validation](docs/TESTING.md#wi-fi-direct-stabilization-retest).
+
+- Wi-Fi Direct stabilization closed as best effort. Sender route and callback ownership review found no demonstrated defect requiring another code change. Full large-file physical delivery and the sender's durable acknowledgement remain unverified. Broader device reliability is future scope.
+
+## Phase 1–12 stabilization audit
+
+- The consolidated JVM run passed 157 tests with two documented Windows skips. Standard and isolated APK builds passed. Final lint reported 0 errors and 12 warnings. All 34 selected Android instrumentation cases have passing evidence after correcting and rerunning a Keystore test assertion.
+- The current Samsung pair reconnected securely and delivered text in both directions with matching durable records. The chat now shows the coordinator's authenticated TLS status. Open physical checks remain listed in [the audit results](docs/TESTING.md#phase-112-stabilization-audit).
