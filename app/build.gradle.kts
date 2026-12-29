@@ -53,6 +53,7 @@ dependencies {
     implementation(libs.androidx.hilt.navigation.compose)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.hilt.android)
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
     ksp(libs.hilt.compiler)
 
     implementation(platform(libs.compose.bom))

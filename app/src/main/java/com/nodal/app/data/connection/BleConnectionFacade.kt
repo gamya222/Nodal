@@ -38,6 +38,9 @@ internal class BleConnectionFacade(
     fun attachmentReceiver(receiver: (UUID, com.nodal.app.domain.messaging.AttachmentFrame) -> Unit) { coordinator.onAttachment = receiver }
     fun transmitAttachment(session: UUID, frame: com.nodal.app.domain.messaging.AttachmentFrame, done: (Boolean) -> Unit) =
         coordinator.transmitAttachment(session, frame, done)
+    fun relayReceiver(receiver: (UUID, ByteArray) -> Unit) { coordinator.onRelay = receiver }
+    fun transmitRelay(session: UUID, payload: ByteArray, complete: (Boolean) -> Unit) =
+        coordinator.transmitRelay(session, payload, complete)
     fun syncProfile() = coordinator.syncProfile()
     fun transmit(session: UUID, envelope: MessageEnvelope, completed: (Boolean) -> Unit) =
         coordinator.transmitMessage(session, envelope, completed)
@@ -202,7 +205,7 @@ internal class BleConnectionFacade(
             authenticated = { peer ->
                 if (coordinator.owns(secure)) {
                     val verified = SessionTrust(peer.id, peer.fingerprint, config.trust.read(peer.id), config.trust,
-                        peer.contactsProtocol, peer.wifiHandoffProtocol, peer.deletionProtocol, peer.attachmentProtocol)
+                        peer.contactsProtocol, peer.wifiHandoffProtocol, peer.deletionProtocol, peer.attachmentProtocol, peer.relayProtocol)
                     if (coordinator.owns(secure)) {
                         when {
                             peer.id in revoking || coordinator.contactRemovalPending(peer.id) || verified.keyConflict || localId == peer.id ||

@@ -17,6 +17,8 @@ import com.nodal.app.data.discovery.AndroidDiscoveryRadio
 import com.nodal.app.data.connection.AndroidGattControlClient
 import com.nodal.app.data.connection.BleConnectionFacade
 import com.nodal.app.data.connection.DeviceTlsIdentity
+import com.nodal.app.data.connection.DeviceRelayIdentity
+import com.nodal.app.domain.messaging.RelayCoordinator
 import com.nodal.app.data.connection.SecureSessions
 import com.nodal.app.data.local.DataStorePeerTrust
 import com.nodal.app.data.connection.NodalGattControlServer
@@ -27,6 +29,7 @@ import com.nodal.app.domain.discovery.DiscoveryPhase
 import com.nodal.app.domain.discovery.DiscoverySession
 import com.nodal.app.domain.discovery.DiscoveryTokenProvider
 import com.nodal.app.domain.connection.ConnectionPhase
+import com.nodal.app.domain.connection.ConnectionState
 import com.nodal.app.domain.model.DeviceIdentity
 import com.nodal.app.domain.repository.PermissionRequestHistoryRepository
 import com.nodal.app.domain.repository.DeviceIdentityRepository
@@ -54,6 +57,7 @@ import com.nodal.app.domain.connection.TransportEndpoint
 import com.nodal.app.domain.connection.TransportCandidate
 import com.nodal.app.domain.connection.TransportPolicy
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
@@ -68,6 +72,7 @@ internal class CommunicationRuntime @Inject constructor(
     client: AndroidGattControlClient,
     private val wifi: WifiDirectRadio,
     tlsIdentity: DeviceTlsIdentity,
+    relayIdentity: DeviceRelayIdentity,
     private val peerTrust: DataStorePeerTrust,
     identityRepository: DeviceIdentityRepository,
     private val tokens: DiscoveryTokenProvider,
@@ -96,10 +101,19 @@ internal class CommunicationRuntime @Inject constructor(
     val attachments = AttachmentTransfers(scope, messages, attachmentFiles.disk, { localIdentity?.deviceId }, connection.state,
         { id -> peerTrust.read(id)?.takeUnless { it.revoked }?.fingerprint }, connection::transmitAttachment,
         ::prepareAttachmentWifi, ::connectAttachmentWifi, ::useAttachmentWifi, ::finishAttachmentWifi)
+    private val relayHints = mutableMapOf<UUID, Pair<Long, Long>>()
+    val relay = RelayCoordinator(scope, messages, delivery, { localIdentity?.deviceId }, connection.state,
+        ::relayAllowed, { localIdentity?.let { identity -> withContext(Dispatchers.IO) { relayIdentity.load(identity) } } },
+        peerTrust::read, peerTrust::relayCard, peerTrust::saveRelayCard, { session.localToken },
+        ::rememberRelayHint,
+        { relayEndpoint(it) != null }, ::dialRelay,
+        { peer -> connection.expectedIncomingPeer = peer }, connection::transmitRelay,
+        SystemClock::elapsedRealtime, System::currentTimeMillis)
     init {
         connection.setForeground(false)
         connection.messagingReceiver(delivery::receive)
         connection.attachmentReceiver(attachments::receive)
+        connection.relayReceiver(relay::receiveFrame)
         connection.prepareIncomingWifiSwitch = { ticket -> foreground && wifi.prepareIncomingHandoff(ticket) }
         connection.enableIncomingWifiSwitch = wifi::enableIncomingHandoff
         connection.wifiSwitchFailed = ::wifiSwitchFailed
@@ -149,7 +163,13 @@ internal class CommunicationRuntime @Inject constructor(
         scope.launch {
             identityRepository.observe().collect {
                 val previous = localIdentity
-                localIdentity = it.getOrNull()
+                val next = it.getOrNull()
+                if (previous == null && next != null) {
+                    try { messages.recoverInterruptedSends(next.deviceId.toString()) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { transportStatus = "Could not recover interrupted messages." }
+                }
+                localIdentity = next
                 if (previous?.username != localIdentity?.username) connection.syncProfile()
             }
         }
@@ -215,7 +235,10 @@ internal class CommunicationRuntime @Inject constructor(
     fun toggleAutomatic() {
         automatic = !automatic
         wake.trySend(Unit)
-        if (!automatic && !connection.switchingWifi) cancelSelection()
+        if (!automatic && !connection.switchingWifi) {
+            relay.stop()
+            cancelSelection()
+        }
     }
 
     private fun candidates(): List<TransportCandidate> {
@@ -228,6 +251,59 @@ internal class CommunicationRuntime @Inject constructor(
         }
     }
 
+    private fun relayAllowed() = foreground && automatic && !addingContact && issue == null &&
+        !wifiState.value.active && !connection.switchingWifi && !attachments.busy &&
+        selection?.isActive != true
+
+    private fun rememberRelayHint(peer: UUID, hint: Long) {
+        val now = SystemClock.elapsedRealtime()
+        relayHints.entries.removeAll { now - it.value.second >= 60_000 }
+        relayHints[peer] = hint to now
+        if (relayHints.size > 64) relayHints.remove(relayHints.minBy { it.value.second }.key)
+    }
+
+    private fun relayEndpoint(peer: UUID): TransportEndpoint? {
+        val now = SystemClock.elapsedRealtime()
+        if (contacts.value[peer]?.revoked != false) return null
+        val visible = state.value.peers.filter { now - it.lastSeen < 15_000 }
+        val hint = relayHints[peer]?.takeIf { now - it.second < 60_000 }?.first
+        if (hint != null && relayHints.count { it.value.first == hint && now - it.value.second < 60_000 } == 1) {
+            visible.singleOrNull { it.token == hint }?.let { return TransportEndpoint(TransportKind.BLE, it.token) }
+        }
+        val tokens = visible.map { it.token }.toSet()
+        return policy.choose(peer, candidates().filter { it.endpoint.kind == TransportKind.BLE && it.endpoint.discoveryId in tokens })
+    }
+
+    private suspend fun dialRelay(peer: UUID): ConnectionState? {
+        if (!relayAllowed()) return null
+        fun current() = connection.state.value.takeIf {
+            it.messagingSession != null && !it.finishing && it.peer?.deviceId == peer &&
+                it.transport == TransportKind.BLE && it.relaySupported
+        }
+        current()?.let { return it }
+        if (relayEndpoint(peer) == null) return null
+        connection.expectedIncomingPeer = peer
+        if (connection.state.value.messagingSession != null) connection.disconnect()
+        val idle = withTimeoutOrNull(7_000) { connection.state.first {
+            current() != null || it.phase in idlePhases && !it.finishing
+        } } ?: return null
+        if (idle.messagingSession != null) return current()
+        if (!relayAllowed()) return null
+        val endpoint = relayEndpoint(peer) ?: return null
+        begin(endpoint, peer, manual = false)
+        try {
+            return withTimeoutOrNull(15_000) {
+                connection.state.first { current() != null || it.phase == ConnectionPhase.FAILED || it.phase == ConnectionPhase.REJECTED }
+                current()
+            }
+        } finally {
+            val state = connection.state.value
+            if (state.messagingSession == null && connectingContact == peer && state.phase !in idlePhases && !state.finishing) {
+                connection.cancel()
+            }
+        }
+    }
+
     private suspend fun runAutomaticDiscovery() {
         val recovery = wifiRecovery?.takeIf { SystemClock.elapsedRealtime() < wifiRecoveryUntil }
         if ((foreground && !automatic) || (addingContact && recovery == null) || connection.switchingWifi ||
@@ -236,6 +312,20 @@ internal class CommunicationRuntime @Inject constructor(
         val current = connection.state.value
         if (trusted.isEmpty() || current.finishing) return
         val activePeer = current.peer?.deviceId.takeIf { current.messagingSession != null }
+        if (relay.busy) {
+            val now = SystemClock.elapsedRealtime()
+            if (relayAllowed() && state.value.canStart && now >= nextScan) {
+                nextScan = now + 50_000
+                session.start(rotateTokenAfterMs = 120_000)
+            }
+            return
+        }
+        if (activePeer != null && recovery == null) {
+            try { relay.tick() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Relay key or storage setup failed. Keep servicing direct BLE. */ }
+            if (relay.busy) return
+        }
         if (activePeer != null && recovery != null) return
         if (activePeer != null && (!foreground || trusted.size < 2 || current.transport != TransportKind.BLE)) return
         if (activePeer == null && current.phase !in idlePhases) return
@@ -273,7 +363,7 @@ internal class CommunicationRuntime @Inject constructor(
     }
 
     fun requestEndpoint(endpoint: TransportEndpoint) {
-        if (!foreground || connection.state.value.finishing || connection.switchingWifi) return
+        if (!foreground || relay.busy || connection.state.value.finishing || connection.switchingWifi) return
         if (candidates().none { it.endpoint == endpoint && it.eligible }) {
             transportStatus = "Endpoint no longer available. Discover again."
             return
@@ -348,7 +438,10 @@ internal class CommunicationRuntime @Inject constructor(
 
     fun setAddingContact(value: Boolean) {
         addingContact = value
-        if (value) start()
+        if (value) {
+            relay.stop()
+            start()
+        }
     }
 
     fun cancelSelection() {
@@ -367,6 +460,7 @@ internal class CommunicationRuntime @Inject constructor(
         running = active
         connection.allowNewContacts(visible)
         if (leavingUi) {
+            relay.stop()
             cancelSelection()
             wifi.stop("Wi-Fi Direct ended when Nodal left the foreground")
             releaseDiscoveryHint()
@@ -528,6 +622,8 @@ internal class CommunicationRuntime @Inject constructor(
     }
 
     private fun stopRadios() {
+        relay.stop()
+        relayHints.clear()
         wifi.stop("Wi-Fi Direct ended when Nodal communication stopped")
         releaseDiscoveryHint()
         automaticWork?.cancel()

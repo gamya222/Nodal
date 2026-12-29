@@ -11,10 +11,14 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.nodal.app.domain.connection.PeerTrust
 import com.nodal.app.domain.connection.PeerTrustStore
+import com.nodal.app.domain.messaging.RelayCard
+import java.util.Base64
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
@@ -57,6 +61,24 @@ internal class DataStorePeerTrust(private val store: DataStore<Preferences>) : P
     }
     override suspend fun read(peer: UUID) = observe(peer).first()
 
+    suspend fun relayCard(peer: UUID, pin: String): RelayCard? {
+        val preferences = store.data.first()
+        val contact = record(preferences, peer) ?: return null
+        if (contact.revoked || contact.keyVersion != 1 || contact.fingerprint != pin) return null
+        val raw = preferences[stringPreferencesKey("$peer.relayCard")] ?: return null
+        return withContext(Dispatchers.Default) {
+            runCatching { RelayCard.decode(Base64.getDecoder().decode(raw)) }.getOrNull()?.takeIf { it.pin == pin }
+        }
+    }
+
+    suspend fun saveRelayCard(peer: UUID, pin: String, card: RelayCard) {
+        store.edit {
+            val current = record(it, peer) ?: return@edit
+            if (!current.revoked && current.keyVersion == 1 && current.fingerprint == pin && card.pin == pin)
+                it[stringPreferencesKey("$peer.relayCard")] = Base64.getEncoder().encodeToString(card.encode())
+        }
+    }
+
     override suspend fun approve(peer: UUID, fingerprint: String, name: String, previous: PeerTrust?): Boolean {
         var saved = false
         store.edit { preferences ->
@@ -68,6 +90,7 @@ internal class DataStorePeerTrust(private val store: DataStore<Preferences>) : P
                 saved = true
                 return@edit
             }
+            if (current?.fingerprint != fingerprint || current.revoked) preferences.remove(stringPreferencesKey("$peer.relayCard"))
             preferences[stringPreferencesKey("$peer.key")] = fingerprint
             preferences[stringPreferencesKey("$peer.name")] = name
             preferences[booleanPreferencesKey("$peer.revoked")] = false
@@ -111,6 +134,7 @@ internal class DataStorePeerTrust(private val store: DataStore<Preferences>) : P
     }
 
     private fun markRevoked(preferences: androidx.datastore.preferences.core.MutablePreferences, peer: UUID) {
+        preferences.remove(stringPreferencesKey("$peer.relayCard"))
         preferences[booleanPreferencesKey("$peer.revoked")] = true
         preferences[longPreferencesKey("$peer.updated")] = System.currentTimeMillis()
         preferences[stringPreferencesKey("$peer.revision")] = UUID.randomUUID().toString()

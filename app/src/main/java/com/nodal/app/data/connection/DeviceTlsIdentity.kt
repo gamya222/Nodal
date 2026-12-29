@@ -21,7 +21,8 @@ import javax.net.ssl.X509TrustManager
 import javax.security.auth.x500.X500Principal
 
 internal data class TlsPeer(val id: UUID, val fingerprint: String, val contactsProtocol: Boolean = false,
-    val wifiHandoffProtocol: Boolean = false, val deletionProtocol: Boolean = false, val attachmentProtocol: Boolean = false)
+    val wifiHandoffProtocol: Boolean = false, val deletionProtocol: Boolean = false, val attachmentProtocol: Boolean = false,
+    val relayProtocol: Boolean = false)
 
 internal fun tlsPeer(certificate: X509Certificate): TlsPeer {
     val subject = certificate.subjectX500Principal.getName(X500Principal.RFC2253)
@@ -63,8 +64,14 @@ internal fun nodalTlsContext(key: PrivateKey, certificate: X509Certificate): SSL
 
 @Singleton
 internal class DeviceTlsIdentity @Inject constructor() {
-    @Synchronized
     fun newContext(id: UUID, generation: UUID? = null): SSLContext {
+        val identity = entry(id, generation)
+        // A new context per connection keeps TLS session resumption outside this protocol.
+        return nodalTlsContext(identity.privateKey, identity.certificate as X509Certificate)
+    }
+
+    @Synchronized
+    fun entry(id: UUID, generation: UUID?): KeyStore.PrivateKeyEntry {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val alias = if (generation == null) "nodal-tls-v1-$id" else "nodal-tls-v1-$id-$generation"
         if (!store.containsAlias(alias)) {
@@ -77,8 +84,6 @@ internal class DeviceTlsIdentity @Inject constructor() {
                 generateKeyPair()
             }
         }
-        val entry = store.getEntry(alias, null) as KeyStore.PrivateKeyEntry
-        // A new context per connection keeps TLS session resumption outside this protocol.
-        return nodalTlsContext(entry.privateKey, entry.certificate as X509Certificate)
+        return store.getEntry(alias, null) as KeyStore.PrivateKeyEntry
     }
 }

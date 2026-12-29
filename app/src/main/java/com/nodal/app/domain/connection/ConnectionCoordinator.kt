@@ -22,7 +22,8 @@ internal enum class ConnectionPhase { DISCONNECTED, CONNECTING, PREPARING, OUTGO
 internal data class PeerIdentity(val deviceId: UUID, val username: String)
 internal enum class SessionAuthentication { NONE, AUTHENTICATING, FIRST_CONTACT, TRUSTED_KEY, AUTHENTICATED }
 internal data class ConnectionState(val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED, val peer: PeerIdentity? = null, val requesterName: String? = null, val error: String? = null, val finishing: Boolean = false, val messagingSession: UUID? = null, val transport: TransportKind? = null, val authentication: SessionAuthentication = SessionAuthentication.NONE,
-    val peerFingerprint: String? = null, val deletionSupported: Boolean = false, val attachmentSupported: Boolean = false)
+    val peerFingerprint: String? = null, val deletionSupported: Boolean = false, val attachmentSupported: Boolean = false,
+    val relaySupported: Boolean = false)
 internal interface ConnectionTransport : AutoCloseable {
     fun send(frame: ByteArray): Boolean
     fun sendTerminal(frame: ByteArray, finished: (Boolean) -> Unit): Boolean =
@@ -65,10 +66,21 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
         val authenticated = trust?.takeIf { next.messagingSession != null && authentication == SessionAuthentication.AUTHENTICATED }
         mutable.value = next.copy(transport = kind, authentication = authentication,
             peerFingerprint = authenticated?.fingerprint, deletionSupported = authenticated?.deletionProtocol == true,
-            attachmentSupported = authenticated?.attachmentProtocol == true)
+            attachmentSupported = authenticated?.attachmentProtocol == true, relaySupported = authenticated?.relayProtocol == true)
     }
 
     var onMessage: (UUID, MessageEnvelope) -> Unit = { _, _ -> }
+    var onRelay: (UUID, ByteArray) -> Unit = { _, _ -> }
+
+    fun transmitRelay(expected: UUID, payload: ByteArray, completed: (Boolean) -> Unit): Boolean {
+        val active = state.value
+        if (active.messagingSession != expected || !active.relaySupported || active.finishing ||
+            active.transport != TransportKind.BLE || payload.size !in 1..ConnectionControlProtocol.MAX_PAYLOAD_BYTES) return false
+        val raw = ConnectionControlProtocol.encode(ConnectionControlProtocol.Frame(ConnectionControlProtocol.Type.RELAY,
+            expected, request, payload))
+        return transport?.sendTerminal(raw, completed) == true
+    }
+
     var onAttachment: (UUID, AttachmentFrame) -> Unit = { _, _ -> }
 
     fun transmitAttachment(expected: UUID, frame: AttachmentFrame, completed: (Boolean) -> Unit): Boolean {
@@ -286,6 +298,11 @@ internal class ConnectionCoordinator(private val scope: CoroutineScope, private 
                 if (frame.payload.size != 17 || frame.payload.last().toInt() !in 0..1) return fail("Invalid Wi-Fi Direct readiness response")
                 val ticket = checkNotNull(frame.payload.copyOf(16).readTicket())
                 onWifiPrepared(ticket, frame.payload.last() == 1.toByte())
+            }
+            ConnectionControlProtocol.Type.RELAY -> {
+                val active = state.value
+                if (active.messagingSession == frame.sessionId && active.relaySupported && active.transport == TransportKind.BLE)
+                    onRelay(frame.sessionId, frame.payload)
             }
             ConnectionControlProtocol.Type.ATTACHMENT -> {
                 val active = state.value

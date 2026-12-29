@@ -39,6 +39,7 @@ internal fun ChatScreen(vm: CommunicationRuntime, conversation: Conversation, ba
     val connection by vm.connection.state.collectAsStateWithLifecycle()
     val online = connection.messagingSession != null && connection.peer?.deviceId.toString() == conversation.peer
     val contacts by vm.contacts.collectAsStateWithLifecycle()
+    val routing by vm.relay.routing.collectAsStateWithLifecycle()
     val contact = contacts[UUID.fromString(conversation.peer)]
     var limit by rememberSaveable(conversation.peer) { mutableIntStateOf(50) }
     val rows by remember(conversation.owner, conversation.peer, limit) {
@@ -180,7 +181,7 @@ internal fun ChatScreen(vm: CommunicationRuntime, conversation: Conversation, ba
                             (online && !connection.deletionSupported)) "Unable to confirm deletion" else "Deletion pending"
                         else -> when (row.status) {
                             "DELIVERED" -> "Delivered"
-                            "SENDING" -> "Sending"
+                            "SENDING" -> if (routing == row.id) "Routing" else "Sending"
                             "SENT" -> "Sent"
                             "RETRY_REQUIRED" -> "Retry required"
                             else -> "Queued"

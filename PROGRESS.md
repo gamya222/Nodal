@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 11 — Selective attachment transfers. The synchronized Phase 10 baseline has recorded physical acceptance. Phase 11 physical acceptance is pending.
+Phase 13 — Secure multi-hop messaging. Three-device physical acceptance is pending.
 
 Room persists history and queued messages. On two phones, bidirectional BLE delivery worked offline, and a queued message survived relaunch and delivered after fresh approval. Both phones kept the header, Send button and latest message visible when opening and closing the keyboard.
 
@@ -134,3 +134,9 @@ Room persists history and queued messages. On two phones, bidirectional BLE deli
 
 - The consolidated JVM run passed 157 tests with two documented Windows skips. Standard and isolated APK builds passed. Final lint reported 0 errors and 12 warnings. All 34 selected Android instrumentation cases have passing evidence after correcting and rerunning a Keystore test assertion.
 - The current Samsung pair reconnected securely and delivered text in both directions with matching durable records. The chat now shows the coordinator's authenticated TLS status. Open physical checks remain listed in [the audit results](docs/TESTING.md#phase-112-stabilization-audit).
+
+## Phase 13 secure multi-hop messaging
+
+- Text and eligible deletion requests can use one foreground BLE relay with HPKE confidentiality and pinned identity signatures. The final recipient signs its receipt after Room commits.
+- Direct provisioned contact keys bind encryption to the intended installation. The relay uses sequential authenticated BLE connections and keeps ciphertext only in bounded memory. Direct delivery stays preferred.
+- Three-device physical acceptance is pending. See [Phase 13 validation](docs/TESTING.md#phase-13-secure-relay-validation).

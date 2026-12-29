@@ -455,3 +455,21 @@ Baseline was main at `4c99af1` with the existing uncommitted image, 128 KiB, MTU
 - Complete large-file Wi-Fi Direct transfer was excluded from the audit. It remains best effort with unresolved route readiness across devices.
 
 - Fresh post-MTU physical attachment check passed. The SM-M115F encoded the generated JPEG to 52,659 bytes. The SM-A217F stored one complete matching file, decoded it upright at 768 × 1024, and recorded one delivered row. The sender recorded one matching delivered row and a durable acknowledgement over BLE. SHA-256 was `399d428aafbf83c4b966e1f29e75e0d27830b1f9920de4ce1fb6491c0ad826d8`. The test observed 56.7 seconds from the acceptance action, with 51.676 seconds in the sender's transfer loop. Device radio settings and USB keep-awake matched the prior baseline, and both isolated background services were stopped afterward.
+
+## Phase 13 secure relay validation
+
+### Three-device physical acceptance checklist
+
+1. Install Phase 13 on A, B and C. Verify their pinned contacts and provision A and C directly before separating them. Confirm direct delivery with an authenticated durable acknowledgement while A and C are in range.
+2. Keep each app visible and leave B in BLE reach of both endpoints. Put A and C out of direct BLE range of each other. Verify B has a recent eligible endpoint for C and that Nodal keeps a single approved link on B as it switches from A to C and back.
+3. Send synthetic text from A. Verify one durable C row with the original ID, no copy of the text on B, and Delivered on A only after C's receipt comes back.
+4. Break B's return link during a second attempt. Verify A retains the original queue entry and that a bounded retry produces one C row and an authenticated receipt. Check that Bluetooth loss or revoked trust releases the relay resources without delivering unauthorized data.
+5. Verify a relayed Delete for Everyone request after a delivered text, preserving the existing eligibility window and tombstone rules. Verify ordinary direct messaging after relay cleanup.
+
+Physical status remains pending until a real A → B → C delivery and its return acknowledgement are observed. Emulator tests replace transport links with logical fixtures and exercise the production crypto and storage paths.
+
+### Non-physical results
+
+- 38 targeted JVM tests passed with zero failures or skips across relay crypto and framing, TLS negotiation, connection coordination, Phase 10 authorization, and backup snapshots. The relay checks cover maximum-size text, wrong recipient and signing keys, ciphertext and header tampering, forged and replayed receipts, route loops, expiry, and stale fragments.
+- Seven focused API 35 emulator cases have passing evidence. They covered Android Keystore signing and wrapped HPKE key recreation, lost receipt and same-ID recovery, duplicate suppression, a relayed deletion and final receipt, unavailable routes, revoked trust and local cancellation, direct delivery, and backup restore. The first run exposed a fixture missing the prior conversation required by the production queue. After fixing the fixture, all four affected cases passed. Those four cases also passed against the final abandoned-fragment cleanup. The three-node cases use real Room and production encryption and coordination with simulated BLE links.
+- Incremental debug and instrumentation APK builds passed. Lint reported 0 errors and 12 warnings. No Room migration was required.

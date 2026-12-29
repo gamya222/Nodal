@@ -41,6 +41,7 @@ internal class TlsControlLink(
     private val offerWifiHandoff: Boolean = true,
     private val offerDeletion: Boolean = offerWifiHandoff,
     private val offerAttachments: Boolean = offerDeletion,
+    private val offerRelay: Boolean = offerAttachments,
 ) : ConnectionTransport {
     private sealed interface Event {
         class Wire(val bytes: ByteArray) : Event
@@ -63,6 +64,7 @@ internal class TlsControlLink(
                     if (offerContactsProtocol) {
                         sslParameters = sslParameters.apply {
                             applicationProtocols = when {
+                                offerWifiHandoff && offerDeletion && offerAttachments && offerRelay -> arrayOf("nodal-contacts/5", "nodal-contacts/4", "nodal-contacts/3", "nodal-contacts/2", "nodal-contacts/1")
                                 offerWifiHandoff && offerDeletion && offerAttachments -> arrayOf("nodal-contacts/4", "nodal-contacts/3", "nodal-contacts/2", "nodal-contacts/1")
                                 offerWifiHandoff && offerDeletion -> arrayOf("nodal-contacts/3", "nodal-contacts/2", "nodal-contacts/1")
                                 offerWifiHandoff -> arrayOf("nodal-contacts/2", "nodal-contacts/1")
@@ -138,10 +140,10 @@ internal class TlsControlLink(
                         if (!ready) {
                             val leaf = engine.session.peerCertificates.single() as X509Certificate
                             val protocol = engine.applicationProtocol
-                            val peer = tlsPeer(leaf).copy(contactsProtocol = protocol in setOf("nodal-contacts/1", "nodal-contacts/2", "nodal-contacts/3", "nodal-contacts/4"),
-                                wifiHandoffProtocol = protocol in setOf("nodal-contacts/2", "nodal-contacts/3", "nodal-contacts/4"),
-                                deletionProtocol = protocol in setOf("nodal-contacts/3", "nodal-contacts/4"),
-                                attachmentProtocol = protocol == "nodal-contacts/4")
+                            val peer = tlsPeer(leaf).copy(contactsProtocol = protocol in setOf("nodal-contacts/1", "nodal-contacts/2", "nodal-contacts/3", "nodal-contacts/4", "nodal-contacts/5"),
+                                wifiHandoffProtocol = protocol in setOf("nodal-contacts/2", "nodal-contacts/3", "nodal-contacts/4", "nodal-contacts/5"),
+                                deletionProtocol = protocol in setOf("nodal-contacts/3", "nodal-contacts/4", "nodal-contacts/5"),
+                                attachmentProtocol = protocol in setOf("nodal-contacts/4", "nodal-contacts/5"), relayProtocol = protocol == "nodal-contacts/5")
                             withContext(foreground) {
                                 if (!closed) {
                                     ready = true

@@ -152,6 +152,9 @@ internal abstract class Messages {
     abstract suspend fun transition(seq: Long, fromStatus: String, toStatus: String, inc: Int = 0): Int
     @Query("UPDATE ChatMessage SET status='QUEUED' WHERE owner=:owner AND peer=:peer AND sender=:owner AND status IN ('SENT','SENDING')")
     abstract suspend fun interrupted(owner: String, peer: String)
+
+    @Query("UPDATE ChatMessage SET status='QUEUED' WHERE owner=:owner AND sender=:owner AND status IN ('SENT','SENDING') AND deletion IS NULL AND hidden=0")
+    abstract suspend fun recoverInterruptedSends(owner: String)
     @Query("SELECT status FROM ChatMessage WHERE seq=:seq")
     abstract fun status(seq: Long): Flow<String?>
     @Query("UPDATE ChatMessage SET status='DELIVERED' WHERE sender=:local AND owner=:local AND peer=:peer AND recipient=:peer AND id=:id AND attempts>0 AND deletion IS NULL AND (peerPin IS NULL OR peerPin=:pin) AND status IN ('QUEUED','SENDING','SENT','RETRY_REQUIRED')")
@@ -168,6 +171,20 @@ internal abstract class Messages {
 
     @Query("UPDATE ChatMessage SET status='SENDING', attempts=attempts+1, peerPin=COALESCE(peerPin,:pin) WHERE seq=:seq AND status='QUEUED' AND (peerPin IS NULL OR peerPin=:pin)")
     abstract suspend fun claimSend(seq: Long, pin: String?): Int
+
+    @Query("""
+        SELECT * FROM ChatMessage WHERE owner=:owner AND sender=:owner AND recipient=peer AND peer!=:excluded
+        AND peerPin IS NOT NULL AND (deletion='PENDING' OR
+           (created>=:since AND status='QUEUED' AND deletion IS NULL AND hidden=0))
+        ORDER BY CASE WHEN deletion='PENDING' THEN 0 ELSE 1 END, seq LIMIT 16
+    """)
+    abstract suspend fun relayWork(owner: String, excluded: String, since: Long): List<ChatMessage>
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM ChatMessage WHERE owner=:owner AND peer=:peer AND sender=:owner
+            AND (deletion='PENDING' OR (hidden=0 AND status IN ('QUEUED','SENDING','SENT'))))
+    """)
+    abstract suspend fun directPending(owner: String, peer: String): Boolean
     @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND seq=:seq")
     abstract suspend fun selected(owner: String, peer: String, seq: Long): ChatMessage?
     @Query("SELECT * FROM ChatMessage WHERE owner=:owner AND peer=:peer AND sender=:sender AND id=:id")

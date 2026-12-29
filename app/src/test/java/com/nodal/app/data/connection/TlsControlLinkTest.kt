@@ -95,6 +95,7 @@ class TlsControlLinkTest {
 
     private class Pairing(
         scope: CoroutineScope, legacyServer: Boolean = false, contactsV1: Boolean = false, deletion: Boolean = true,
+        relay: Boolean = true,
     ) : AutoCloseable {
         val sentByAlice = Wire()
         private val sentByBob = Wire()
@@ -104,7 +105,7 @@ class TlsControlLinkTest {
         val a = TlsControlLink(scope, sentByAlice, aliceContext, true, { ready.send(it) }, {}, { failed.trySend(Unit) })
         val b = TlsControlLink(scope, sentByBob, bobContext, false, { ready.send(it) },
             { received.trySend(it) }, { failed.trySend(Unit) }, offerContactsProtocol = !legacyServer,
-            offerWifiHandoff = !contactsV1, offerDeletion = deletion && !contactsV1)
+            offerWifiHandoff = !contactsV1, offerDeletion = deletion && !contactsV1, offerRelay = relay)
 
         init { sentByAlice.remote = b; sentByBob.remote = a }
         suspend fun handshake(): List<TlsPeer> {
@@ -115,6 +116,15 @@ class TlsControlLinkTest {
             return peers
         }
         override fun close() { a.close(); b.close() }
+    }
+
+    @Test fun relayCapabilityIsNegotiatedWithoutBreakingPhaseElevenPeers() = runBlocking {
+        withTimeout(10_000) {
+            Pairing(this).use { pair -> assertTrue(pair.handshake().all { it.relayProtocol && it.attachmentProtocol }) }
+            Pairing(this, relay = false).use { pair ->
+                assertTrue(pair.handshake().all { !it.relayProtocol && it.attachmentProtocol })
+            }
+        }
     }
 
     private fun frame() = Protocol.encode(Protocol.Frame(Protocol.Type.IDENTITY, UUID.randomUUID(), 7, "private text".toByteArray()))

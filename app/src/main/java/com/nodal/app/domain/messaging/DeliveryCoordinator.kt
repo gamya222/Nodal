@@ -5,6 +5,7 @@ import com.nodal.app.data.messaging.Conversation
 import com.nodal.app.data.messaging.Messages
 import com.nodal.app.data.messaging.TextReceipt
 import com.nodal.app.domain.connection.ConnectionState
+import com.nodal.app.domain.connection.PeerTrust
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -178,6 +179,49 @@ internal class DeliveryCoordinator(
             if (attempt < MAX_ATTEMPTS) delay(500L shl (attempt - 1))
         }
         return true
+    }
+
+    suspend fun claimRelay(row: ChatMessage, pin: String): Boolean = submitLock.withLock {
+        if (local()?.toString() != row.owner || trustedPin(UUID.fromString(row.peer)) != pin) return@withLock false
+        if (row.deletion == "PENDING") {
+            messages.selected(row.owner, row.peer, row.seq)?.let { it.deletion == "PENDING" && it.peerPin == pin } == true
+        } else messages.claimSend(row.seq, pin) != 0
+    }
+
+    suspend fun relayStillAuthorized(row: ChatMessage, pin: String): Boolean {
+        if (local()?.toString() != row.owner || trustedPin(UUID.fromString(row.peer)) != pin) return false
+        val current = messages.selected(row.owner, row.peer, row.seq) ?: return false
+        return current.peerPin == pin && if (row.deletion == "PENDING") current.deletion == "PENDING"
+            else current.status == "SENDING" && current.deletion == null && !current.hidden
+    }
+
+    suspend fun submitRelay(row: ChatMessage, pin: String, submit: () -> Boolean): Boolean = submitLock.withLock {
+        relayStillAuthorized(row, pin) && submit()
+    }
+
+    suspend fun releaseRelay(row: ChatMessage, needsRetry: Boolean) = submitLock.withLock {
+        if (row.deletion == "PENDING") {
+            if (needsRetry) messages.deletionUnconfirmed(row.seq)
+        } else {
+            messages.transition(row.seq, "SENDING", if (needsRetry) "RETRY_REQUIRED" else "QUEUED")
+        }
+    }
+
+    suspend fun finishRelay(row: ChatMessage, pin: String, accepted: Boolean) = submitLock.withLock {
+        if (!relayStillAuthorized(row, pin)) return@withLock
+        if (row.deletion == "PENDING") {
+            if (accepted) messages.confirmDeletion(row.owner, row.peer, row.id, row.created, pin)
+            else messages.rejectDeletion(row.owner, row.peer, row.id, row.created, pin)
+        } else if (accepted) messages.acknowledge(row.owner, row.peer, row.id, pin)
+    }
+
+    suspend fun receiveRelay(packet: MessageEnvelope, sender: PeerTrust): Boolean? = submitLock.withLock {
+        if (local() != packet.recipient || sender.id != packet.sender || trustedPin(sender.id) != sender.fingerprint) return@withLock null
+        val conversation = Conversation(packet.recipient.toString(), sender.id.toString(), sender.name)
+        if (packet.deletion == DeletionFrame.REQUEST) return@withLock messages.receiveDeletion(conversation, packet, sender.fingerprint)
+        val receipt = messages.receiveText(conversation, packet, sender.fingerprint)
+        if (receipt == TextReceipt.INSERTED) onNewMessage(packet)
+        receipt != TextReceipt.REJECTED
     }
 
     fun receive(session: UUID, packet: MessageEnvelope) {
